@@ -1,0 +1,6 @@
+{
+  "name": "BattleX",
+  "description": "BattleX competitive esports tournament arena for BR Full Map, Clash Squad, Lone Wolf, and Survival matches with real-time slot booking, coin wallet, and leaderboards.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

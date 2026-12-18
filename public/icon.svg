@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="50%" r="65%">
+      <stop offset="0%" stop-color="#102247" />
+      <stop offset="100%" stop-color="#060B18" />
+    </radialGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE68A" />
+      <stop offset="50%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#B45309" />
+    </linearGradient>
+    <linearGradient id="steel" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F8FAFC" />
+      <stop offset="55%" stop-color="#94A3B8" />
+      <stop offset="100%" stop-color="#334155" />
+    </linearGradient>
+    <linearGradient id="cyanGlow" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#67E8F9" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="108" fill="url(#bg)" />
+  <path d="M256 76L406 140V256C406 346 342 414 256 440C170 414 106 346 106 256V140L256 76Z" fill="#0B1528" stroke="url(#gold)" stroke-width="16" stroke-linejoin="round" />
+  <path d="M256 104L378 156V254C378 326 325 382 256 406C187 382 134 326 134 254V156L256 104Z" fill="none" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="6" stroke-linejoin="round" />
+  <path d="M124 128L256 232L388 128L284 256L388 384L256 280L124 384L228 256Z" fill="url(#steel)" stroke="url(#gold)" stroke-width="12" stroke-linejoin="round" />
+  <path d="M164 166L256 238L348 166" fill="none" stroke="url(#gold)" stroke-width="8" stroke-linecap="round" />
+  <path d="M164 346L256 274L348 346" fill="none" stroke="url(#cyanGlow)" stroke-width="8" stroke-linecap="round" />
+</svg>
