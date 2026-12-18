@@ -1,0 +1,491 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import type { Request, Response } from 'express';
+import nodemailer from 'nodemailer';
+import { createServer as createViteServer } from 'vite';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT || 3000);
+const HOST = '0.0.0.0';
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+const OTP_TTL_MS = 10 * 60 * 1000;
+const RESEND_COOLDOWN_MS = 60 * 1000;
+const SEND_WINDOW_MS = 15 * 60 * 1000;
+const MAX_SENDS_PER_EMAIL = 5;
+const MAX_SENDS_PER_IP = 15;
+const MAX_VERIFY_ATTEMPTS = 5;
+const VERIFICATION_TOKEN_TTL_MS = 15 * 60 * 1000;
+const MAX_STORE_SIZE = 5000;
+
+const SIGNING_SECRET =
+  process.env.OTP_SIGNING_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+
+interface OtpRecord {
+  hash: string;
+  salt: string;
+  expiresAt: number;
+  lastSentAt: number;
+  attempts: number;
+}
+
+interface RateBucket {
+  timestamps: number[];
+}
+
+const otpStore = new Map<string, OtpRecord>();
+const emailSendLimits = new Map<string, RateBucket>();
+const ipSendLimits = new Map<string, RateBucket>();
+const consumedTokenJtis = new Map<string, number>();
+
+function cleanupExpiredStores(): void {
+  const now = Date.now();
+  for (const [key, rec] of otpStore) {
+    if (rec.expiresAt <= now) {
+      otpStore.delete(key);
+    }
+  }
+  for (const [key, bucket] of emailSendLimits) {
+    const fresh = bucket.timestamps.filter((ts) => now - ts < SEND_WINDOW_MS);
+    if (fresh.length === 0) {
+      emailSendLimits.delete(key);
+    } else {
+      bucket.timestamps = fresh;
+    }
+  }
+  for (const [key, bucket] of ipSendLimits) {
+    const fresh = bucket.timestamps.filter((ts) => now - ts < SEND_WINDOW_MS);
+    if (fresh.length === 0) {
+      ipSendLimits.delete(key);
+    } else {
+      bucket.timestamps = fresh;
+    }
+  }
+  for (const [jti, exp] of consumedTokenJtis) {
+    if (exp <= now) {
+      consumedTokenJtis.delete(jti);
+    }
+  }
+}
+
+setInterval(cleanupExpiredStores, 5 * 60 * 1000).unref();
+
+function getClientIp(req: Request): string {
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function checkRateLimit(
+  store: Map<string, RateBucket>,
+  key: string,
+  maxHits: number
+): boolean {
+  const now = Date.now();
+  const existing = store.get(key);
+  const recent = existing
+    ? existing.timestamps.filter((ts) => now - ts < SEND_WINDOW_MS)
+    : [];
+  if (recent.length >= maxHits) {
+    store.set(key, { timestamps: recent });
+    return false;
+  }
+  recent.push(now);
+  if (store.size > MAX_STORE_SIZE && !store.has(key)) {
+    cleanupExpiredStores();
+  }
+  store.set(key, { timestamps: recent });
+  return true;
+}
+
+function normalizeAndValidateEmail(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.trim().toLowerCase();
+  if (cleaned.length < 6 || cleaned.length > 120) return null;
+  if (/[\r\n<>]/.test(cleaned)) return null;
+  if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(cleaned)) return null;
+  if (cleaned.endsWith('@battlex.app')) return null;
+  return cleaned;
+}
+
+function hashOtp(otp: string, salt: string): string {
+  return crypto.createHash('sha256').update(`${otp}:${salt}`).digest('hex');
+}
+
+function safeHexEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
+}
+
+function signVerificationToken(email: string): string {
+  const payloadObj = {
+    email,
+    exp: Date.now() + VERIFICATION_TOKEN_TTL_MS,
+    jti: crypto.randomBytes(16).toString('hex'),
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SIGNING_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function verifyAndConsumeToken(token: string, expectedEmail: string): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return false;
+
+  const expectedSig = crypto
+    .createHmac('sha256', SIGNING_SECRET)
+    .update(payloadB64)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sigB64, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return false;
+  }
+
+  let parsed: { email?: unknown; exp?: unknown; jti?: unknown };
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return false;
+  }
+  if (
+    typeof parsed.email !== 'string' ||
+    typeof parsed.exp !== 'number' ||
+    typeof parsed.jti !== 'string'
+  ) {
+    return false;
+  }
+  if (parsed.exp <= Date.now()) return false;
+  if (parsed.email !== expectedEmail) return false;
+  if (consumedTokenJtis.has(parsed.jti)) return false;
+
+  consumedTokenJtis.set(parsed.jti, parsed.exp);
+  return true;
+}
+
+function getEmailProviderConfig() {
+  const resendKey = process.env.RESEND_API_KEY?.trim() || '';
+  const smtpUser = process.env.SMTP_USER?.trim() || '';
+  const smtpPass = process.env.SMTP_PASS?.trim() || '';
+  const smtpHost = process.env.SMTP_HOST?.trim() || 'smtp.gmail.com';
+  const smtpPort = Number(process.env.SMTP_PORT || 465);
+  const smtpFrom = process.env.SMTP_FROM?.trim() || '';
+
+  if (resendKey) {
+    return {
+      mode: 'resend' as const,
+      resendKey,
+      from: smtpFrom || 'BattleX <onboarding@resend.dev>',
+    };
+  }
+  if (smtpUser && smtpPass) {
+    return {
+      mode: 'smtp' as const,
+      smtpHost,
+      smtpPort: Number.isFinite(smtpPort) ? smtpPort : 465,
+      smtpUser,
+      smtpPass,
+      from: smtpFrom || `BattleX <${smtpUser}>`,
+    };
+  }
+  return { mode: 'none' as const };
+}
+
+function buildOtpEmailContent(otp: string): { subject: string; text: string; html: string } {
+  const safeOtp = otp.replace(/\D/g, '').slice(0, 6);
+  const subject = `${safeOtp} is your BattleX verification OTP`;
+  const text = [
+    `Your BattleX Gmail verification OTP is: ${safeOtp}`,
+    '',
+    'This code will expire in 10 minutes.',
+    'Do not share this OTP with anyone.',
+    '',
+    'If you did not request this code, you can safely ignore this email.',
+  ].join('\n');
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+  <body style="margin:0;padding:24px;background:#0C131F;font-family:Arial,sans-serif;color:#F8FAFC;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:480px;margin:0 auto;background:#131C2E;border:1px solid #1E293B;border-radius:16px;padding:28px;">
+      <tr>
+        <td style="text-align:center;">
+          <div style="font-size:24px;font-weight:800;letter-spacing:1px;color:#FBBF24;margin-bottom:8px;">BattleX</div>
+          <h1 style="font-size:18px;font-weight:700;color:#FFFFFF;margin:0 0 12px;">Gmail Verification Code</h1>
+          <p style="font-size:14px;line-height:1.5;color:#CBD5E1;margin:0 0 20px;">
+            Enter the 6-digit OTP below to verify your Gmail address and complete your signup.
+          </p>
+          <div style="display:inline-block;padding:14px 28px;border-radius:12px;background:#0B345B;border:1px solid #38BDF8;font-size:32px;font-weight:800;letter-spacing:8px;color:#FFFFFF;font-family:monospace;">
+            ${safeOtp}
+          </div>
+          <p style="font-size:12px;color:#94A3B8;margin:20px 0 0;line-height:1.5;">
+            Valid for <strong>10 minutes</strong>. Never share this code with anyone.<br />
+            If you did not request this OTP, please ignore this email.
+          </p>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>`;
+
+  return { subject, text, html };
+}
+
+async function sendOtpEmail(toEmail: string, otp: string): Promise<void> {
+  const config = getEmailProviderConfig();
+  if (config.mode === 'none') {
+    throw new Error('EMAIL_PROVIDER_NOT_CONFIGURED');
+  }
+
+  const { subject, text, html } = buildOtpEmailContent(otp);
+
+  if (config.mode === 'resend') {
+    const resp = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${config.resendKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: config.from,
+        to: [toEmail],
+        subject,
+        text,
+        html,
+      }),
+    });
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => '');
+      throw new Error(`EMAIL_SEND_FAILED:${resp.status}:${errText.slice(0, 120)}`);
+    }
+    return;
+  }
+
+  const transporter = nodemailer.createTransport({
+    host: config.smtpHost,
+    port: config.smtpPort,
+    secure: config.smtpPort === 465,
+    auth: {
+      user: config.smtpUser,
+      pass: config.smtpPass,
+    },
+  });
+
+  await transporter.sendMail({
+    from: config.from,
+    to: toEmail,
+    subject,
+    text,
+    html,
+  });
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '16kb' }));
+
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    next();
+  });
+
+  app.get('/api/auth/otp-config', (_req: Request, res: Response) => {
+    const cfg = getEmailProviderConfig();
+    res.json({ configured: cfg.mode !== 'none' });
+  });
+
+  app.post('/api/auth/send-email-otp', async (req: Request, res: Response) => {
+    try {
+      const email = normalizeAndValidateEmail(req.body?.email);
+      if (!email) {
+        res.status(400).json({ error: 'Please enter a valid Gmail address.' });
+        return;
+      }
+
+      const cfg = getEmailProviderConfig();
+      if (cfg.mode === 'none') {
+        res.status(503).json({
+          code: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+          error:
+            'Gmail OTP service abhi configured nahi hai. AI Studio Secrets mein SMTP_USER aur SMTP_PASS (Gmail App Password) ya RESEND_API_KEY add karein.',
+        });
+        return;
+      }
+
+      const now = Date.now();
+      const existing = otpStore.get(email);
+      if (existing && now - existing.lastSentAt < RESEND_COOLDOWN_MS) {
+        const waitSec = Math.ceil((RESEND_COOLDOWN_MS - (now - existing.lastSentAt)) / 1000);
+        res.status(429).json({
+          error: `Please wait ${waitSec} seconds before requesting a new OTP.`,
+          retryAfterSeconds: waitSec,
+        });
+        return;
+      }
+
+      const clientIp = getClientIp(req);
+      if (
+        !checkRateLimit(emailSendLimits, email, MAX_SENDS_PER_EMAIL) ||
+        !checkRateLimit(ipSendLimits, clientIp, MAX_SENDS_PER_IP)
+      ) {
+        res.status(429).json({
+          error: 'Too many OTP requests. Please wait 15 minutes and try again.',
+        });
+        return;
+      }
+
+      if (otpStore.size > MAX_STORE_SIZE && !otpStore.has(email)) {
+        cleanupExpiredStores();
+      }
+
+      const otp = crypto.randomInt(100000, 1000000).toString();
+      const salt = crypto.randomBytes(16).toString('hex');
+      const record: OtpRecord = {
+        hash: hashOtp(otp, salt),
+        salt,
+        expiresAt: now + OTP_TTL_MS,
+        lastSentAt: now,
+        attempts: 0,
+      };
+      otpStore.set(email, record);
+
+      try {
+        await sendOtpEmail(email, otp);
+      } catch (sendErr) {
+        otpStore.delete(email);
+        const message = sendErr instanceof Error ? sendErr.message : '';
+        console.error('OTP email delivery failed:', message.slice(0, 160));
+        res.status(502).json({
+          error:
+            'OTP email send nahi ho paya. Please SMTP/Resend settings check karein ya thodi der baad try karein.',
+        });
+        return;
+      }
+
+      res.json({
+        sent: true,
+        expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
+        resendAfterSeconds: Math.floor(RESEND_COOLDOWN_MS / 1000),
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to send OTP right now. Please try again.' });
+    }
+  });
+
+  app.post('/api/auth/verify-email-otp', (req: Request, res: Response) => {
+    const email = normalizeAndValidateEmail(req.body?.email);
+    const rawOtp = typeof req.body?.otp === 'string' ? req.body.otp.replace(/\D/g, '') : '';
+
+    if (!email) {
+      res.status(400).json({ error: 'Please enter a valid Gmail address.' });
+      return;
+    }
+    if (rawOtp.length !== 6) {
+      res.status(400).json({ error: 'Please enter the 6-digit OTP sent to your Gmail.' });
+      return;
+    }
+
+    const record = otpStore.get(email);
+    if (!record) {
+      res.status(400).json({ error: 'No active OTP found. Please request a new OTP.' });
+      return;
+    }
+    if (record.expiresAt <= Date.now()) {
+      otpStore.delete(email);
+      res.status(400).json({ error: 'This OTP has expired. Please request a new OTP.' });
+      return;
+    }
+    if (record.attempts >= MAX_VERIFY_ATTEMPTS) {
+      otpStore.delete(email);
+      res.status(429).json({
+        error: 'Too many wrong attempts. Please request a new OTP.',
+      });
+      return;
+    }
+
+    const computedHash = hashOtp(rawOtp, record.salt);
+    if (!safeHexEqual(computedHash, record.hash)) {
+      record.attempts += 1;
+      const remaining = Math.max(0, MAX_VERIFY_ATTEMPTS - record.attempts);
+      if (remaining === 0) {
+        otpStore.delete(email);
+        res.status(429).json({
+          error: 'Too many wrong attempts. Please request a new OTP.',
+        });
+        return;
+      }
+      res.status(400).json({
+        error: `Invalid OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`,
+      });
+      return;
+    }
+
+    otpStore.delete(email);
+    const verificationToken = signVerificationToken(email);
+    res.json({
+      verified: true,
+      email,
+      verificationToken,
+    });
+  });
+
+  app.post('/api/auth/consume-verification-token', (req: Request, res: Response) => {
+    const email = normalizeAndValidateEmail(req.body?.email);
+    const token =
+      typeof req.body?.verificationToken === 'string' ? req.body.verificationToken.trim() : '';
+    if (!email || !token) {
+      res.status(400).json({ error: 'Missing email verification token.' });
+      return;
+    }
+    if (!verifyAndConsumeToken(token, email)) {
+      res.status(403).json({
+        error: 'Gmail OTP verification expired or invalid. Please verify your Gmail again.',
+      });
+      return;
+    }
+    res.json({ valid: true, email });
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ error: 'API route not found.' });
+  });
+
+  if (!IS_PROD) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      const indexPath = path.join(distDir, 'index.html');
+      if (fs.existsSync(indexPath)) {
+        res.sendFile(indexPath);
+      } else {
+        res.status(404).send('Build output not found.');
+      }
+    });
+  }
+
+  app.listen(PORT, HOST, () => {
+    console.log(`BattleX server running on http://${HOST}:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

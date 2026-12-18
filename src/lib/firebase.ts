@@ -6,6 +6,7 @@ import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   sendPasswordResetEmail,
+  sendEmailVerification,
   EmailAuthProvider,
   reauthenticateWithCredential,
   updatePassword,
@@ -105,21 +106,16 @@ function normalizePhoneDigits(raw: string): string {
   return raw.replace(/\D/g, '');
 }
 
-function phoneToAuthEmail(phone: string): string {
-  const digits = normalizePhoneDigits(phone);
-  return `p${digits}@battlex.app`;
-}
-
 function mapAuthError(err: unknown): string {
   const code = (err as { code?: string })?.code || '';
   if (code === 'auth/email-already-in-use') {
-    return 'This email or phone number is already registered. Switch to Login instead.';
+    return 'This Gmail address is already registered. Switch to Login instead.';
   }
   if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-    return 'Invalid credentials or password.';
+    return 'Invalid Gmail address or password.';
   }
   if (code === 'auth/invalid-email') {
-    return 'Please enter a valid email address.';
+    return 'Please enter a valid Gmail address.';
   }
   if (code === 'auth/weak-password') {
     return 'Password must be at least 6 characters.';
@@ -160,78 +156,125 @@ function looksLikePhoneHandle(value: string | undefined | null, phoneDigits?: st
   return false;
 }
 
-export async function signUpWithPhone(params: {
-  username: string;
-  phoneNumber: string;
-  password: string;
-}): Promise<User> {
-  const digits = normalizePhoneDigits(params.phoneNumber);
-  if (digits.length < 10 || digits.length > 15) {
-    throw new Error('Enter a valid 10 to 15 digit phone number.');
-  }
-  const displayName = params.username.trim().slice(0, 40);
-  if (displayName.length < 2) {
-    throw new Error('Please enter your name (at least 2 characters).');
-  }
-  const normalizedHandle = displayName
-    .toLowerCase()
-    .replace(/\s+/g, '_')
-    .replace(/[^a-z0-9_]/g, '')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 24);
-  const cleanUser =
-    normalizedHandle.length >= 3 && !looksLikePhoneHandle(normalizedHandle, digits)
-      ? normalizedHandle
-      : `player_${digits.slice(-4)}`;
-  if (params.password.length < 6) {
-    throw new Error('Password must be at least 6 characters.');
+export async function sendGmailOtp(email: string): Promise<{
+  expiresInSeconds: number;
+  resendAfterSeconds: number;
+}> {
+  const cleanEmail = email.trim().toLowerCase().slice(0, 120);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.endsWith('@battlex.app')) {
+    throw new Error('Please enter a valid Gmail address.');
   }
 
-  const authEmail = phoneToAuthEmail(digits).toLowerCase();
-  pendingPhoneSignupOverrides.set(authEmail, {
-    username: cleanUser,
-    inGameName: displayName,
-    phoneNumber: digits,
-  });
-
+  let res: globalThis.Response;
   try {
-    const cred = await createUserWithEmailAndPassword(
-      auth,
-      authEmail,
-      params.password
-    );
-    await updateProfile(cred.user, { displayName });
-    await ensureUserProfile(cred.user, {
-      username: cleanUser,
-      inGameName: displayName,
-      phoneNumber: digits,
+    res = await fetch('/api/auth/send-email-otp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: cleanEmail }),
     });
-    return cred.user;
-  } catch (err) {
-    throw new Error(mapAuthError(err));
-  } finally {
-    pendingPhoneSignupOverrides.delete(authEmail);
+  } catch {
+    throw new Error('Network error while sending OTP. Please try again.');
+  }
+
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    expiresInSeconds?: number;
+    resendAfterSeconds?: number;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'Could not send OTP to your Gmail. Please try again.');
+  }
+  return {
+    expiresInSeconds: Number(data.expiresInSeconds || 600),
+    resendAfterSeconds: Number(data.resendAfterSeconds || 60),
+  };
+}
+
+export async function verifyGmailOtp(params: {
+  email: string;
+  otp: string;
+}): Promise<{ email: string; verificationToken: string }> {
+  const cleanEmail = params.email.trim().toLowerCase().slice(0, 120);
+  const cleanOtp = params.otp.replace(/\D/g, '').slice(0, 6);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.endsWith('@battlex.app')) {
+    throw new Error('Please enter a valid Gmail address.');
+  }
+  if (cleanOtp.length !== 6) {
+    throw new Error('Please enter the 6-digit OTP sent to your Gmail.');
+  }
+
+  let res: globalThis.Response;
+  try {
+    res = await fetch('/api/auth/verify-email-otp', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: cleanEmail, otp: cleanOtp }),
+    });
+  } catch {
+    throw new Error('Network error while verifying OTP. Please try again.');
+  }
+
+  const data = (await res.json().catch(() => ({}))) as {
+    error?: string;
+    verified?: boolean;
+    email?: string;
+    verificationToken?: string;
+  };
+  if (!res.ok || !data.verified || !data.verificationToken) {
+    throw new Error(data.error || 'Invalid or expired OTP. Please try again.');
+  }
+  return {
+    email: data.email || cleanEmail,
+    verificationToken: data.verificationToken,
+  };
+}
+
+async function consumeGmailVerificationToken(
+  email: string,
+  verificationToken: string
+): Promise<void> {
+  let res: globalThis.Response;
+  try {
+    res = await fetch('/api/auth/consume-verification-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, verificationToken }),
+    });
+  } catch {
+    throw new Error('Network error while confirming Gmail verification. Please try again.');
+  }
+
+  const data = (await res.json().catch(() => ({}))) as { error?: string; valid?: boolean };
+  if (!res.ok || !data.valid) {
+    throw new Error(
+      data.error || 'Gmail OTP verification expired or invalid. Please verify again.'
+    );
   }
 }
 
 export async function signUpWithEmail(params: {
   username: string;
   email: string;
-  phoneNumber?: string;
   password: string;
+  verificationToken: string;
 }): Promise<User> {
   const cleanEmail = params.email.trim().toLowerCase().slice(0, 120);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.endsWith('@battlex.app')) {
-    throw new Error('Please enter a valid personal email address.');
+    throw new Error('Please enter a valid Gmail address.');
   }
   const displayName = params.username.trim().slice(0, 40);
   if (displayName.length < 2) {
     throw new Error('Please enter your name (at least 2 characters).');
   }
-  const digits = params.phoneNumber ? normalizePhoneDigits(params.phoneNumber).slice(0, 15) : '';
-  if (digits && (digits.length < 10 || digits.length > 15)) {
-    throw new Error('Enter a valid 10 to 15 digit phone number (or leave blank).');
+  if (params.password.length < 6) {
+    throw new Error('Password must be at least 6 characters.');
   }
+  if (!params.verificationToken) {
+    throw new Error('Please verify your Gmail address with OTP before creating an account.');
+  }
+
+  await consumeGmailVerificationToken(cleanEmail, params.verificationToken);
+
   const normalizedHandle = displayName
     .toLowerCase()
     .replace(/\s+/g, '_')
@@ -244,20 +287,16 @@ export async function signUpWithEmail(params: {
     .replace(/[^a-z0-9_]/g, '')
     .slice(0, 20);
   const cleanUser =
-    normalizedHandle.length >= 3 && !looksLikePhoneHandle(normalizedHandle, digits)
+    normalizedHandle.length >= 3 && !looksLikePhoneHandle(normalizedHandle)
       ? normalizedHandle
       : emailHandle.length >= 3
       ? emailHandle
       : `player_${Date.now().toString().slice(-4)}`;
 
-  if (params.password.length < 6) {
-    throw new Error('Password must be at least 6 characters.');
-  }
-
   pendingPhoneSignupOverrides.set(cleanEmail, {
     username: cleanUser,
     inGameName: displayName,
-    phoneNumber: digits,
+    phoneNumber: '',
   });
 
   try {
@@ -266,8 +305,9 @@ export async function signUpWithEmail(params: {
     await ensureUserProfile(cred.user, {
       username: cleanUser,
       inGameName: displayName,
-      phoneNumber: digits,
+      phoneNumber: '',
     });
+    sendEmailVerification(cred.user).catch(() => {});
     return cred.user;
   } catch (err) {
     throw new Error(mapAuthError(err));
@@ -276,72 +316,23 @@ export async function signUpWithEmail(params: {
   }
 }
 
-export async function signInWithPhone(params: {
-  phoneNumber: string;
+export async function signInWithEmail(params: {
+  email: string;
   password: string;
 }): Promise<User> {
-  const digits = normalizePhoneDigits(params.phoneNumber);
-  if (digits.length < 10 || digits.length > 15) {
-    throw new Error('Enter a valid 10 to 15 digit phone number.');
+  const cleanEmail = params.email.trim().toLowerCase().slice(0, 120);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.endsWith('@battlex.app')) {
+    throw new Error('Please enter your registered Gmail address.');
   }
   if (!params.password) {
     throw new Error('Enter your password.');
   }
-  const candidates = [digits];
-  if (digits.length === 10) {
-    candidates.push(`91${digits}`);
-  } else if (digits.length === 12 && digits.startsWith('91')) {
-    candidates.push(digits.slice(2));
+  try {
+    const cred = await signInWithEmailAndPassword(auth, cleanEmail, params.password);
+    return cred.user;
+  } catch (err) {
+    throw new Error(mapAuthError(err));
   }
-
-  let lastErr: unknown;
-  for (const candidateDigits of candidates) {
-    try {
-      const cred = await signInWithEmailAndPassword(
-        auth,
-        phoneToAuthEmail(candidateDigits),
-        params.password
-      );
-      return cred.user;
-    } catch (err) {
-      lastErr = err;
-      const code = (err as { code?: string })?.code || '';
-      if (
-        code !== 'auth/invalid-credential' &&
-        code !== 'auth/wrong-password' &&
-        code !== 'auth/user-not-found'
-      ) {
-        throw new Error(mapAuthError(err));
-      }
-    }
-  }
-  throw new Error(mapAuthError(lastErr));
-}
-
-export async function signInWithEmailOrPhone(params: {
-  identifier: string;
-  password: string;
-}): Promise<User> {
-  const raw = params.identifier.trim();
-  if (!raw) {
-    throw new Error('Enter your registered phone number or email.');
-  }
-  if (!params.password) {
-    throw new Error('Enter your password.');
-  }
-  if (raw.includes('@')) {
-    const cleanEmail = raw.toLowerCase();
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
-      throw new Error('Please enter a valid email address.');
-    }
-    try {
-      const cred = await signInWithEmailAndPassword(auth, cleanEmail, params.password);
-      return cred.user;
-    } catch (err) {
-      throw new Error(mapAuthError(err));
-    }
-  }
-  return signInWithPhone({ phoneNumber: raw, password: params.password });
 }
 
 export async function requestPasswordReset(email: string): Promise<void> {

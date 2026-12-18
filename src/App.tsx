@@ -5,9 +5,10 @@ import {
   testConnection,
   subscribeAuth,
   signInWithGoogle,
-  signInWithEmailOrPhone,
-  signUpWithPhone,
+  signInWithEmail,
   signUpWithEmail,
+  sendGmailOtp,
+  verifyGmailOtp,
   requestPasswordReset,
   changeAccountPassword,
   signOutUser,
@@ -703,25 +704,24 @@ function BattleXAppContent() {
     showToast(`Signed in to ${branding.appName}!`);
   };
 
-  const handleLogin = async (params: { identifier: string; password: string }) => {
-    await signInWithEmailOrPhone(params);
+  const handleLogin = async (params: { email: string; password: string }) => {
+    await signInWithEmail(params);
     showToast(`Logged in to ${branding.appName}!`);
   };
 
-  const handlePhoneSignUp = async (params: {
-    username: string;
-    phoneNumber: string;
-    password: string;
-  }) => {
-    await signUpWithPhone(params);
-    showToast(`${branding.appName} account created!`);
+  const handleSendGmailOtp = async (email: string) => {
+    return sendGmailOtp(email);
+  };
+
+  const handleVerifyGmailOtp = async (params: { email: string; otp: string }) => {
+    return verifyGmailOtp(params);
   };
 
   const handleEmailSignUp = async (params: {
     username: string;
     email: string;
-    phoneNumber?: string;
     password: string;
+    verificationToken: string;
   }) => {
     await signUpWithEmail(params);
     showToast(`${branding.appName} account created!`);
@@ -1088,7 +1088,8 @@ function BattleXAppContent() {
           appName={branding.appName}
           apkDownloadUrl={branding.apkDownloadUrl}
           onLogin={handleLogin}
-          onPhoneSignUp={handlePhoneSignUp}
+          onSendGmailOtp={handleSendGmailOtp}
+          onVerifyGmailOtp={handleVerifyGmailOtp}
           onEmailSignUp={handleEmailSignUp}
           onResetPassword={handleResetPassword}
           onGoogleSignIn={handleGoogleSignIn}
