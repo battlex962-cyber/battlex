@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -461,9 +462,15 @@ async function startServer(): Promise<void> {
     res.status(404).json({ error: 'API route not found.' });
   });
 
+  const httpServer = http.createServer(app);
+
   if (!IS_PROD) {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        ws: { server: httpServer },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -480,7 +487,7 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  httpServer.listen(PORT, HOST, () => {
     console.log(`BattleX server running on http://${HOST}:${PORT}`);
   });
 }
