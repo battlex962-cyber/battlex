@@ -9,8 +9,6 @@ import {
   signUpWithEmail,
   sendGmailOtp,
   verifyGmailOtp,
-  sendPhoneSmsOtp,
-  confirmPhoneSmsOtp,
   requestPasswordReset,
   changeAccountPassword,
   signOutUser,
@@ -719,23 +717,6 @@ function BattleXAppContent() {
     return verifyGmailOtp(params);
   };
 
-  const handleSendPhoneOtp = async (phoneNumber: string) => {
-    return sendPhoneSmsOtp({ phoneNumber });
-  };
-
-  const handleVerifyPhoneOtp = async (params: {
-    otp: string;
-    username?: string;
-    phoneNumber?: string;
-  }) => {
-    await confirmPhoneSmsOtp(params);
-    showToast(
-      params.username
-        ? `${branding.appName} account created!`
-        : `Logged in to ${branding.appName}!`
-    );
-  };
-
   const handleEmailSignUp = async (params: {
     username: string;
     email: string;
@@ -1114,8 +1095,6 @@ function BattleXAppContent() {
           onLogin={handleLogin}
           onSendGmailOtp={handleSendGmailOtp}
           onVerifyGmailOtp={handleVerifyGmailOtp}
-          onSendPhoneOtp={handleSendPhoneOtp}
-          onVerifyPhoneOtp={handleVerifyPhoneOtp}
           onEmailSignUp={handleEmailSignUp}
           onResetPassword={handleResetPassword}
           onGoogleSignIn={handleGoogleSignIn}

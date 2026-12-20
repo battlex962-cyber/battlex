@@ -12,11 +12,8 @@ import {
   updatePassword,
   linkWithCredential,
   updateProfile,
-  RecaptchaVerifier,
-  signInWithPhoneNumber,
   signOut,
   onAuthStateChanged,
-  type ConfirmationResult,
   type User,
 } from 'firebase/auth';
 import {
@@ -135,149 +132,7 @@ function mapAuthError(err: unknown): string {
   if (code === 'auth/operation-not-allowed') {
     return 'This sign-in method must be enabled in Firebase Console -> Authentication -> Sign-in method.';
   }
-  if (code === 'auth/billing-not-enabled') {
-    return 'Phone SMS OTP ke liye Firebase project mein Blaze billing plan ON karna zaroori hai (Console -> Usage & billing).';
-  }
-  if (code === 'auth/quota-exceeded') {
-    return 'SMS OTP quota khatam ho gaya hai. Thodi der baad try karein ya Gmail OTP use karein.';
-  }
-  if (code === 'auth/invalid-phone-number') {
-    return 'Please enter a valid 10-digit mobile number.';
-  }
-  if (code === 'auth/invalid-verification-code') {
-    return 'Galat OTP code hai. Please check karke sahi 6-digit OTP enter karein.';
-  }
-  if (code === 'auth/code-expired') {
-    return 'Yeh OTP expire ho gaya hai. Please Resend OTP click karein.';
-  }
-  if (code === 'auth/captcha-check-failed') {
-    return 'Security verification fail hui. Page refresh karke dobara try karein.';
-  }
   return err instanceof Error ? err.message : 'Authentication failed. Please try again.';
-}
-
-let activeRecaptchaVerifier: RecaptchaVerifier | null = null;
-let activeConfirmationResult: ConfirmationResult | null = null;
-
-export function clearPhoneRecaptcha(): void {
-  if (activeRecaptchaVerifier) {
-    try {
-      activeRecaptchaVerifier.clear();
-    } catch {
-      // Ignore cleanup error on detached DOM node
-    }
-    activeRecaptchaVerifier = null;
-  }
-  activeConfirmationResult = null;
-}
-
-function formatToE164Phone(raw: string): string {
-  const trimmed = raw.trim();
-  const digits = normalizePhoneDigits(trimmed);
-  if (trimmed.startsWith('+') && digits.length >= 10 && digits.length <= 15) {
-    return `+${digits}`;
-  }
-  if (digits.length === 10) {
-    return `+91${digits}`;
-  }
-  if (digits.length === 12 && digits.startsWith('91')) {
-    return `+${digits}`;
-  }
-  if (digits.length >= 11 && digits.length <= 15) {
-    return `+${digits}`;
-  }
-  throw new Error('Enter a valid 10-digit mobile number (e.g. 9876543210).');
-}
-
-export async function sendPhoneSmsOtp(params: {
-  phoneNumber: string;
-  containerId?: string;
-}): Promise<{ e164Phone: string; resendAfterSeconds: number }> {
-  const e164Phone = formatToE164Phone(params.phoneNumber);
-  const containerId = params.containerId || 'battlex-recaptcha-container';
-  const containerEl = document.getElementById(containerId);
-  if (!containerEl) {
-    throw new Error('Security check container missing. Please refresh the page.');
-  }
-
-  // Always recreate verifier cleanly so resend/retry never throws already-rendered errors
-  if (activeRecaptchaVerifier) {
-    try {
-      activeRecaptchaVerifier.clear();
-    } catch {
-      // Ignore
-    }
-    activeRecaptchaVerifier = null;
-  }
-  containerEl.innerHTML = '';
-
-  try {
-    activeRecaptchaVerifier = new RecaptchaVerifier(auth, containerEl, {
-      size: 'invisible',
-    });
-    activeConfirmationResult = await signInWithPhoneNumber(
-      auth,
-      e164Phone,
-      activeRecaptchaVerifier
-    );
-    return { e164Phone, resendAfterSeconds: 60 };
-  } catch (err) {
-    if (activeRecaptchaVerifier) {
-      try {
-        activeRecaptchaVerifier.clear();
-      } catch {
-        // Ignore
-      }
-      activeRecaptchaVerifier = null;
-    }
-    activeConfirmationResult = null;
-    throw new Error(mapAuthError(err));
-  }
-}
-
-export async function confirmPhoneSmsOtp(params: {
-  otp: string;
-  username?: string;
-  phoneNumber?: string;
-}): Promise<User> {
-  const cleanOtp = params.otp.replace(/\D/g, '').slice(0, 6);
-  if (cleanOtp.length !== 6) {
-    throw new Error('Please enter the 6-digit SMS OTP.');
-  }
-  if (!activeConfirmationResult) {
-    throw new Error('Pehle mobile number dal kar Send OTP click karein.');
-  }
-
-  try {
-    const cred = await activeConfirmationResult.confirm(cleanOtp);
-    const digits = normalizePhoneDigits(cred.user.phoneNumber || params.phoneNumber || '').slice(
-      0,
-      20
-    );
-    const displayName = (params.username || '').trim().slice(0, 40);
-    if (displayName.length >= 2) {
-      const normalizedHandle = displayName
-        .toLowerCase()
-        .replace(/\s+/g, '_')
-        .replace(/[^a-z0-9_]/g, '')
-        .replace(/^_+|_+$/g, '')
-        .slice(0, 24);
-      const cleanUser =
-        normalizedHandle.length >= 3 && !looksLikePhoneHandle(normalizedHandle, digits)
-          ? normalizedHandle
-          : `player_${digits.slice(-4) || cred.user.uid.slice(0, 4)}`;
-      await updateProfile(cred.user, { displayName }).catch(() => {});
-      await ensureUserProfile(cred.user, {
-        username: cleanUser,
-        inGameName: displayName,
-        phoneNumber: digits,
-      });
-    }
-    clearPhoneRecaptcha();
-    return cred.user;
-  } catch (err) {
-    throw new Error(mapAuthError(err));
-  }
 }
 
 const pendingPhoneSignupOverrides = new Map<
