@@ -176,11 +176,19 @@ export async function sendGmailOtp(email: string): Promise<{
     throw new Error('Network error while sending OTP. Please try again.');
   }
 
-  const data = (await res.json().catch(() => ({}))) as {
+  const rawText = await res.text().catch(() => '');
+  let data: {
     error?: string;
     expiresInSeconds?: number;
     resendAfterSeconds?: number;
-  };
+  } = {};
+  try {
+    data = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    throw new Error(
+      'OTP server response invalid. Please app ko Publish/refresh karein ya Email Link option use karein.'
+    );
+  }
   if (!res.ok) {
     throw new Error(data.error || 'Could not send OTP to your Gmail. Please try again.');
   }

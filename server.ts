@@ -217,33 +217,32 @@ function getEmailProviderConfig() {
 
 function buildOtpEmailContent(otp: string): { subject: string; text: string; html: string } {
   const safeOtp = otp.replace(/\D/g, '').slice(0, 6);
-  const subject = `${safeOtp} is your BattleX verification OTP`;
+  const subject = `BattleX Verification Code: ${safeOtp}`;
   const text = [
-    `Your BattleX Gmail verification OTP is: ${safeOtp}`,
+    `Hello,`,
     '',
-    'This code will expire in 10 minutes.',
-    'Do not share this OTP with anyone.',
+    `Your BattleX verification OTP is: ${safeOtp}`,
     '',
-    'If you did not request this code, you can safely ignore this email.',
+    'This code is valid for 10 minutes. Please do not share it with anyone.',
+    '',
+    'If you did not request this code, please ignore this email.',
   ].join('\n');
 
   const html = `<!DOCTYPE html>
 <html lang="en">
-  <body style="margin:0;padding:24px;background:#0C131F;font-family:Arial,sans-serif;color:#F8FAFC;">
-    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:480px;margin:0 auto;background:#131C2E;border:1px solid #1E293B;border-radius:16px;padding:28px;">
+  <body style="margin:0;padding:24px;background:#F1F5F9;font-family:Arial,Helvetica,sans-serif;color:#0F172A;">
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:460px;margin:0 auto;background:#FFFFFF;border:1px solid #E2E8F0;border-radius:12px;padding:28px;">
       <tr>
         <td style="text-align:center;">
-          <div style="font-size:24px;font-weight:800;letter-spacing:1px;color:#FBBF24;margin-bottom:8px;">BattleX</div>
-          <h1 style="font-size:18px;font-weight:700;color:#FFFFFF;margin:0 0 12px;">Gmail Verification Code</h1>
-          <p style="font-size:14px;line-height:1.5;color:#CBD5E1;margin:0 0 20px;">
-            Enter the 6-digit OTP below to verify your Gmail address and complete your signup.
+          <div style="font-size:22px;font-weight:700;color:#0B345B;margin-bottom:8px;">BattleX</div>
+          <p style="font-size:14px;line-height:1.6;color:#334155;margin:0 0 18px;">
+            Your Gmail verification code is:
           </p>
-          <div style="display:inline-block;padding:14px 28px;border-radius:12px;background:#0B345B;border:1px solid #38BDF8;font-size:32px;font-weight:800;letter-spacing:8px;color:#FFFFFF;font-family:monospace;">
+          <div style="display:inline-block;padding:12px 24px;border-radius:8px;background:#F8FAFC;border:1px solid #CBD5E1;font-size:28px;font-weight:700;letter-spacing:6px;color:#0F172A;font-family:monospace;">
             ${safeOtp}
           </div>
-          <p style="font-size:12px;color:#94A3B8;margin:20px 0 0;line-height:1.5;">
-            Valid for <strong>10 minutes</strong>. Never share this code with anyone.<br />
-            If you did not request this OTP, please ignore this email.
+          <p style="font-size:12px;color:#64748B;margin:20px 0 0;line-height:1.5;">
+            This OTP expires in <strong>10 minutes</strong>. Do not share this code with anyone.
           </p>
         </td>
       </tr>
@@ -297,13 +296,22 @@ async function sendOtpEmail(toEmail: string, otp: string): Promise<void> {
     },
   });
 
-  await transporter.sendMail({
+  const info = await transporter.sendMail({
     from: config.from,
+    replyTo: config.smtpUser,
     to: toEmail,
     subject,
     text,
     html,
   });
+
+  if (
+    !Array.isArray(info.accepted) ||
+    info.accepted.length === 0 ||
+    (Array.isArray(info.rejected) && info.rejected.length > 0)
+  ) {
+    throw new Error('SMTP_RECIPIENT_REJECTED');
+  }
 }
 
 function classifyEmailError(
