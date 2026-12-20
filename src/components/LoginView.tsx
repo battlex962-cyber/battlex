@@ -11,6 +11,7 @@ import {
   Mail,
   Lock,
   User,
+  Phone,
   Eye,
   EyeOff,
   KeyRound,
@@ -29,6 +30,15 @@ interface LoginViewProps {
     email: string;
     otp: string;
   }) => Promise<{ email: string; verificationToken: string }>;
+  onSendPhoneOtp: (phoneNumber: string) => Promise<{
+    e164Phone: string;
+    resendAfterSeconds: number;
+  }>;
+  onVerifyPhoneOtp: (params: {
+    otp: string;
+    username?: string;
+    phoneNumber?: string;
+  }) => Promise<void>;
   onEmailSignUp: (params: {
     username: string;
     email: string;
@@ -48,6 +58,8 @@ export function LoginView({
   onLogin,
   onSendGmailOtp,
   onVerifyGmailOtp,
+  onSendPhoneOtp,
+  onVerifyPhoneOtp,
   onEmailSignUp,
   onResetPassword,
   onGoogleSignIn,
@@ -59,9 +71,12 @@ export function LoginView({
   const [mode, setMode] = useState<'login' | 'signup' | 'reset'>(
     isAdminPortal ? 'login' : 'signup'
   );
-  const [verifyMethod, setVerifyMethod] = useState<'otp' | 'link'>('otp');
+  const [verifyMethod, setVerifyMethod] = useState<'otp' | 'link' | 'phone'>('otp');
+  const [loginMethod, setLoginMethod] = useState<'email' | 'phone'>('email');
+
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
+  const [phoneNumber, setPhoneNumber] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
@@ -74,6 +89,12 @@ export function LoginView({
   const [verifiedEmail, setVerifiedEmail] = useState('');
   const [verificationToken, setVerificationToken] = useState('');
 
+  const [phoneOtp, setPhoneOtp] = useState('');
+  const [phoneOtpSentTo, setPhoneOtpSentTo] = useState('');
+  const [phoneResendCooldown, setPhoneResendCooldown] = useState(0);
+  const [phoneInfoMsg, setPhoneInfoMsg] = useState('');
+  const [sendingPhoneOtp, setSendingPhoneOtp] = useState(false);
+
   const [resetEmail, setResetEmail] = useState('');
   const [resetSent, setResetSent] = useState(false);
 
@@ -81,10 +102,16 @@ export function LoginView({
   const [errorMsg, setErrorMsg] = useState('');
 
   const cleanEmail = email.trim().toLowerCase();
+  const cleanPhone = phoneNumber.replace(/\D/g, '');
+  const isPhoneMode =
+    (mode === 'signup' && verifyMethod === 'phone') ||
+    (mode === 'login' && loginMethod === 'phone');
+
   const otpSentForCurrentEmail = Boolean(otpSentTo && otpSentTo === cleanEmail);
   const otpVerifiedForCurrentEmail = Boolean(
     verifiedEmail && verificationToken && verifiedEmail === cleanEmail
   );
+  const phoneOtpSentForCurrent = Boolean(phoneOtpSentTo && phoneOtpSentTo === cleanPhone);
 
   useEffect(() => {
     if (resendCooldown <= 0) return;
@@ -94,16 +121,27 @@ export function LoginView({
     return () => window.clearInterval(timer);
   }, [resendCooldown]);
 
+  useEffect(() => {
+    if (phoneResendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setPhoneResendCooldown((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [phoneResendCooldown]);
+
   const switchMode = (nextMode: 'login' | 'signup' | 'reset') => {
     setMode(nextMode);
     setErrorMsg('');
     setOtpInfoMsg('');
+    setPhoneInfoMsg('');
     if (nextMode !== 'signup') {
       setOtp('');
       setOtpSentTo('');
       setVerifiedEmail('');
       setVerificationToken('');
     }
+    setPhoneOtp('');
+    setPhoneOtpSentTo('');
     if (nextMode === 'reset') {
       setResetSent(false);
       if (email.includes('@')) {
@@ -112,14 +150,25 @@ export function LoginView({
     }
   };
 
-  const switchVerifyMethod = (next: 'otp' | 'link') => {
+  const switchVerifyMethod = (next: 'otp' | 'link' | 'phone') => {
     setVerifyMethod(next);
     setOtp('');
     setOtpSentTo('');
     setVerifiedEmail('');
     setVerificationToken('');
+    setPhoneOtp('');
+    setPhoneOtpSentTo('');
     setErrorMsg('');
     setOtpInfoMsg('');
+    setPhoneInfoMsg('');
+  };
+
+  const switchLoginMethod = (next: 'email' | 'phone') => {
+    setLoginMethod(next);
+    setPhoneOtp('');
+    setPhoneOtpSentTo('');
+    setErrorMsg('');
+    setPhoneInfoMsg('');
   };
 
   const handleSendOtp = async () => {
@@ -178,7 +227,7 @@ export function LoginView({
       });
       setVerifiedEmail(verified.email);
       setVerificationToken(verified.verificationToken);
-      setOtpInfoMsg(`Gmail verified! Ab apna password set karke Create Account click karein.`);
+      setOtpInfoMsg('Gmail verified! Ab apna password set karke Create Account click karein.');
     } catch (err) {
       setErrorMsg(
         err instanceof Error && err.message
@@ -190,6 +239,35 @@ export function LoginView({
     }
   };
 
+  const handleSendPhoneOtp = async () => {
+    if (sendingPhoneOtp || loading) return;
+    if (phoneOtpSentForCurrent && phoneResendCooldown > 0) return;
+    setErrorMsg('');
+    setPhoneInfoMsg('');
+
+    if (cleanPhone.length < 10 || cleanPhone.length > 15) {
+      setErrorMsg('Please enter a valid 10-digit mobile number.');
+      return;
+    }
+
+    setSendingPhoneOtp(true);
+    try {
+      const result = await onSendPhoneOtp(phoneNumber);
+      setPhoneOtp('');
+      setPhoneOtpSentTo(cleanPhone);
+      setPhoneResendCooldown(result.resendAfterSeconds);
+      setPhoneInfoMsg(`6-digit SMS OTP ${result.e164Phone} par bhej diya gaya hai.`);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error && err.message
+          ? err.message
+          : 'SMS OTP send nahi ho paya. Please mobile number aur Firebase Phone Auth settings check karein.'
+      );
+    } finally {
+      setSendingPhoneOtp(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
@@ -198,6 +276,24 @@ export function LoginView({
       if (mode === 'reset') {
         await onResetPassword(resetEmail);
         setResetSent(true);
+      } else if (isPhoneMode) {
+        if (!phoneOtpSentForCurrent) {
+          setLoading(false);
+          await handleSendPhoneOtp();
+          return;
+        }
+        if (mode === 'signup' && username.trim().length < 2) {
+          throw new Error('Please enter your name (at least 2 characters).');
+        }
+        const cleanCode = phoneOtp.replace(/\D/g, '');
+        if (cleanCode.length !== 6) {
+          throw new Error('Please enter the 6-digit SMS OTP.');
+        }
+        await onVerifyPhoneOtp({
+          otp: cleanCode,
+          username: mode === 'signup' ? username.trim() : undefined,
+          phoneNumber,
+        });
       } else if (mode === 'signup') {
         if (verifyMethod === 'link') {
           await onEmailSignUp({
@@ -276,6 +372,9 @@ export function LoginView({
 
   return (
     <div className="min-h-screen bg-[#0C131F] text-slate-100 flex flex-col justify-center px-4 py-8">
+      {/* Invisible reCAPTCHA mount target for Firebase Phone SMS OTP */}
+      <div id="battlex-recaptcha-container" className="sr-only" />
+
       <div className="max-w-5xl w-full mx-auto grid grid-cols-1 lg:grid-cols-12 gap-7 items-stretch">
         {/* Brand & Tournament Overview */}
         <div className="lg:col-span-6 bg-gradient-to-br from-[#0B345B] via-[#102544] to-[#0D1523] border border-slate-700/60 rounded-3xl p-6 sm:p-9 flex flex-col justify-between gap-8">
@@ -448,7 +547,9 @@ export function LoginView({
                     {mode === 'signup' ? `Create ${appName} Account` : 'Welcome Back'}
                   </h3>
                   <p className="text-xs sm:text-sm text-slate-400 mt-1">
-                    {mode === 'signup'
+                    {isPhoneMode
+                      ? 'Mobile number dal kar SMS OTP verify karein.'
+                      : mode === 'signup'
                       ? verifyMethod === 'otp'
                         ? 'Gmail dal kar Send OTP dabayein — 6-digit OTP verify karke account banayein.'
                         : 'Direct signup karein — Gmail par Firebase verification link aayega.'
@@ -458,31 +559,70 @@ export function LoginView({
               </div>
 
               <form onSubmit={handleSubmit} className="space-y-3.5">
-                {mode === 'signup' && (
-                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#0B111E] border border-slate-800 rounded-xl">
+                {mode === 'signup' ? (
+                  <div className="grid grid-cols-3 gap-1 p-1 bg-[#0B111E] border border-slate-800 rounded-xl">
                     <button
                       type="button"
                       onClick={() => switchVerifyMethod('otp')}
-                      className={`min-h-[38px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                      className={`min-h-[38px] px-1 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer ${
                         verifyMethod === 'otp'
                           ? 'bg-emerald-600 text-white shadow-sm'
                           : 'text-slate-400 hover:text-white'
                       }`}
                     >
-                      <KeyRound className="w-3.5 h-3.5" />
-                      Gmail OTP
+                      <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">Gmail OTP</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => switchVerifyMethod('link')}
-                      className={`min-h-[38px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                      className={`min-h-[38px] px-1 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer ${
                         verifyMethod === 'link'
                           ? 'bg-emerald-600 text-white shadow-sm'
                           : 'text-slate-400 hover:text-white'
                       }`}
                     >
+                      <Mail className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">Email Link</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchVerifyMethod('phone')}
+                      className={`min-h-[38px] px-1 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1 cursor-pointer ${
+                        verifyMethod === 'phone'
+                          ? 'bg-emerald-600 text-white shadow-sm'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <Phone className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">Phone OTP</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#0B111E] border border-slate-800 rounded-xl">
+                    <button
+                      type="button"
+                      onClick={() => switchLoginMethod('email')}
+                      className={`min-h-[38px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                        loginMethod === 'email'
+                          ? 'bg-emerald-600 text-white shadow-sm'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
                       <Mail className="w-3.5 h-3.5" />
-                      Email Link
+                      Gmail Login
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => switchLoginMethod('phone')}
+                      className={`min-h-[38px] rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer ${
+                        loginMethod === 'phone'
+                          ? 'bg-emerald-600 text-white shadow-sm'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <Phone className="w-3.5 h-3.5" />
+                      Phone OTP
                     </button>
                   </div>
                 )}
@@ -512,198 +652,306 @@ export function LoginView({
                   </div>
                 )}
 
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="auth-email"
-                    className="block text-xs font-semibold text-slate-300"
-                  >
-                    Gmail Address
-                  </label>
-                  <div className="flex gap-2">
-                    <div className="relative flex-1 min-w-0">
-                      <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                      <input
-                        id="auth-email"
-                        type="email"
-                        required
-                        maxLength={120}
-                        autoComplete="email"
-                        value={email}
-                        onChange={(e) => {
-                          setEmail(e.target.value);
-                          const nextLower = e.target.value.trim().toLowerCase();
-                          if (otpSentTo && nextLower !== otpSentTo) {
-                            setOtpSentTo('');
-                            setOtp('');
-                            setOtpInfoMsg('');
-                          }
-                          if (verifiedEmail && nextLower !== verifiedEmail) {
-                            setVerifiedEmail('');
-                            setVerificationToken('');
-                          }
-                        }}
-                        placeholder="yourname@gmail.com"
-                        className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#0D1523] border border-slate-700 focus:border-amber-400 focus:outline-none text-sm text-white"
-                      />
-                    </div>
-                    {mode === 'signup' && verifyMethod === 'otp' && (
-                      <button
-                        type="button"
-                        onClick={handleSendOtp}
-                        disabled={sendingOtp || loading || (otpSentForCurrentEmail && resendCooldown > 0)}
-                        className="shrink-0 min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
-                      >
-                        {sendingOtp ? (
-                          <>
-                            <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                            <span>Sending...</span>
-                          </>
-                        ) : otpSentForCurrentEmail && resendCooldown > 0 ? (
-                          <span>{resendCooldown}s</span>
-                        ) : otpSentForCurrentEmail ? (
-                          <span>Resend OTP</span>
-                        ) : (
-                          <span>Send OTP</span>
-                        )}
-                      </button>
-                    )}
-                  </div>
-                  {mode === 'signup' && verifyMethod === 'link' && (
-                    <p className="text-[11px] text-slate-400">
-                      Signup ke baad is Gmail par Firebase verification link bheja jayega.
-                    </p>
-                  )}
-                </div>
-
-                {mode === 'signup' && verifyMethod === 'otp' && (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
+                {isPhoneMode ? (
+                  <>
+                    <div className="space-y-1.5">
                       <label
-                        htmlFor="auth-otp"
+                        htmlFor="auth-phone-otp-number"
                         className="block text-xs font-semibold text-slate-300"
                       >
-                        Gmail OTP (6 Digits)
+                        Mobile Number (India +91)
                       </label>
-                      {otpVerifiedForCurrentEmail ? (
-                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-400">
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Verified
-                        </span>
-                      ) : (
-                        otpSentForCurrentEmail && (
+                      <div className="flex gap-2">
+                        <div className="relative flex-1 min-w-0">
+                          <Phone className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            id="auth-phone-otp-number"
+                            type="tel"
+                            inputMode="tel"
+                            required
+                            maxLength={16}
+                            value={phoneNumber}
+                            onChange={(e) => {
+                              setPhoneNumber(e.target.value);
+                              const nextDigits = e.target.value.replace(/\D/g, '');
+                              if (phoneOtpSentTo && nextDigits !== phoneOtpSentTo) {
+                                setPhoneOtpSentTo('');
+                                setPhoneOtp('');
+                                setPhoneInfoMsg('');
+                              }
+                            }}
+                            placeholder="10-digit mobile number"
+                            className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#0D1523] border border-slate-700 focus:border-amber-400 focus:outline-none text-sm font-mono text-white placeholder:font-sans"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={handleSendPhoneOtp}
+                          disabled={
+                            sendingPhoneOtp ||
+                            loading ||
+                            (phoneOtpSentForCurrent && phoneResendCooldown > 0)
+                          }
+                          className="shrink-0 min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                        >
+                          {sendingPhoneOtp ? (
+                            <>
+                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              <span>Sending...</span>
+                            </>
+                          ) : phoneOtpSentForCurrent && phoneResendCooldown > 0 ? (
+                            <span>{phoneResendCooldown}s</span>
+                          ) : phoneOtpSentForCurrent ? (
+                            <span>Resend OTP</span>
+                          ) : (
+                            <span>Send OTP</span>
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="auth-phone-otp-code"
+                          className="block text-xs font-semibold text-slate-300"
+                        >
+                          SMS OTP (6 Digits)
+                        </label>
+                        {phoneOtpSentForCurrent && (
                           <span className="text-[11px] font-semibold text-emerald-400">
                             OTP Sent
                           </span>
-                        )
-                      )}
-                    </div>
-                    <div className="flex gap-2">
-                      <div className="relative flex-1 min-w-0">
+                        )}
+                      </div>
+                      <div className="relative">
                         <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                         <input
-                          id="auth-otp"
+                          id="auth-phone-otp-code"
                           type="text"
                           inputMode="numeric"
                           autoComplete="one-time-code"
                           maxLength={6}
-                          readOnly={otpVerifiedForCurrentEmail}
-                          required={otpSentForCurrentEmail && !otpVerifiedForCurrentEmail}
-                          value={otp}
-                          onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                          placeholder={otpSentForCurrentEmail ? 'Enter 6-digit OTP' : 'OTP'}
-                          className={`w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#0D1523] border focus:outline-none text-sm font-mono font-bold tracking-[0.25em] text-white placeholder:font-sans placeholder:font-normal placeholder:tracking-normal ${
-                            otpVerifiedForCurrentEmail
-                              ? 'border-emerald-500/60 text-emerald-300'
-                              : 'border-slate-700 focus:border-amber-400'
-                          }`}
+                          required={phoneOtpSentForCurrent}
+                          value={phoneOtp}
+                          onChange={(e) => setPhoneOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                          placeholder={phoneOtpSentForCurrent ? 'Enter 6-digit SMS OTP' : 'OTP'}
+                          className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#0D1523] border border-slate-700 focus:border-amber-400 focus:outline-none text-sm font-mono font-bold tracking-[0.25em] text-white placeholder:font-sans placeholder:font-normal placeholder:tracking-normal"
                         />
                       </div>
-                      {otpSentForCurrentEmail && (
-                        <button
-                          type="button"
-                          onClick={handleVerifyOtpInline}
-                          disabled={
-                            verifyingOtp ||
-                            sendingOtp ||
-                            loading ||
-                            otpVerifiedForCurrentEmail ||
-                            otp.replace(/\D/g, '').length !== 6
-                          }
-                          className={`shrink-0 min-h-[46px] px-4 rounded-xl font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed ${
-                            otpVerifiedForCurrentEmail
-                              ? 'bg-emerald-500/20 border border-emerald-500/50 text-emerald-300'
-                              : 'bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-60'
-                          }`}
-                        >
-                          {otpVerifiedForCurrentEmail ? (
-                            <>
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              <span>Verified</span>
-                            </>
-                          ) : verifyingOtp ? (
-                            <>
-                              <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                              <span>Verifying...</span>
-                            </>
-                          ) : (
-                            <span>Verify OTP</span>
-                          )}
-                        </button>
+                      <p className="text-[11px] text-slate-400">
+                        Live SMS OTP ke liye Firebase Console mein Phone Auth + Blaze plan ON
+                        hona chahiye.
+                      </p>
+                    </div>
+
+                    {phoneInfoMsg && (
+                      <div className="bg-emerald-500/10 border border-emerald-500/35 rounded-xl p-3 flex items-start gap-2.5 text-xs text-emerald-200 leading-relaxed">
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                        <span>{phoneInfoMsg}</span>
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="auth-email"
+                        className="block text-xs font-semibold text-slate-300"
+                      >
+                        Gmail Address
+                      </label>
+                      <div className="flex gap-2">
+                        <div className="relative flex-1 min-w-0">
+                          <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                          <input
+                            id="auth-email"
+                            type="email"
+                            required
+                            maxLength={120}
+                            autoComplete="email"
+                            value={email}
+                            onChange={(e) => {
+                              setEmail(e.target.value);
+                              const nextLower = e.target.value.trim().toLowerCase();
+                              if (otpSentTo && nextLower !== otpSentTo) {
+                                setOtpSentTo('');
+                                setOtp('');
+                                setOtpInfoMsg('');
+                              }
+                              if (verifiedEmail && nextLower !== verifiedEmail) {
+                                setVerifiedEmail('');
+                                setVerificationToken('');
+                              }
+                            }}
+                            placeholder="yourname@gmail.com"
+                            className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#0D1523] border border-slate-700 focus:border-amber-400 focus:outline-none text-sm text-white"
+                          />
+                        </div>
+                        {mode === 'signup' && verifyMethod === 'otp' && (
+                          <button
+                            type="button"
+                            onClick={handleSendOtp}
+                            disabled={
+                              sendingOtp ||
+                              loading ||
+                              (otpSentForCurrentEmail && resendCooldown > 0)
+                            }
+                            className="shrink-0 min-h-[46px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {sendingOtp ? (
+                              <>
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                <span>Sending...</span>
+                              </>
+                            ) : otpSentForCurrentEmail && resendCooldown > 0 ? (
+                              <span>{resendCooldown}s</span>
+                            ) : otpSentForCurrentEmail ? (
+                              <span>Resend OTP</span>
+                            ) : (
+                              <span>Send OTP</span>
+                            )}
+                          </button>
+                        )}
+                      </div>
+                      {mode === 'signup' && verifyMethod === 'link' && (
+                        <p className="text-[11px] text-slate-400">
+                          Signup ke baad is Gmail par Firebase verification link bheja jayega.
+                        </p>
                       )}
                     </div>
-                  </div>
-                )}
 
-                {otpInfoMsg && mode === 'signup' && verifyMethod === 'otp' && (
-                  <div className="bg-emerald-500/10 border border-emerald-500/35 rounded-xl p-3 flex items-start gap-2.5 text-xs text-emerald-200 leading-relaxed">
-                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
-                    <span>{otpInfoMsg}</span>
-                  </div>
-                )}
-
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <label
-                      htmlFor="auth-password"
-                      className="block text-xs font-semibold text-slate-300"
-                    >
-                      Password
-                    </label>
-                    {mode === 'login' && (
-                      <button
-                        type="button"
-                        onClick={() => switchMode('reset')}
-                        className="text-xs font-bold text-amber-400 hover:text-amber-300 cursor-pointer"
-                      >
-                        Forgot Password?
-                      </button>
+                    {mode === 'signup' && verifyMethod === 'otp' && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor="auth-otp"
+                            className="block text-xs font-semibold text-slate-300"
+                          >
+                            Gmail OTP (6 Digits)
+                          </label>
+                          {otpVerifiedForCurrentEmail ? (
+                            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-400">
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              Verified
+                            </span>
+                          ) : (
+                            otpSentForCurrentEmail && (
+                              <span className="text-[11px] font-semibold text-emerald-400">
+                                OTP Sent
+                              </span>
+                            )
+                          )}
+                        </div>
+                        <div className="flex gap-2">
+                          <div className="relative flex-1 min-w-0">
+                            <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                            <input
+                              id="auth-otp"
+                              type="text"
+                              inputMode="numeric"
+                              autoComplete="one-time-code"
+                              maxLength={6}
+                              readOnly={otpVerifiedForCurrentEmail}
+                              required={otpSentForCurrentEmail && !otpVerifiedForCurrentEmail}
+                              value={otp}
+                              onChange={(e) => setOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                              placeholder={otpSentForCurrentEmail ? 'Enter 6-digit OTP' : 'OTP'}
+                              className={`w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#0D1523] border focus:outline-none text-sm font-mono font-bold tracking-[0.25em] text-white placeholder:font-sans placeholder:font-normal placeholder:tracking-normal ${
+                                otpVerifiedForCurrentEmail
+                                  ? 'border-emerald-500/60 text-emerald-300'
+                                  : 'border-slate-700 focus:border-amber-400'
+                              }`}
+                            />
+                          </div>
+                          {otpSentForCurrentEmail && (
+                            <button
+                              type="button"
+                              onClick={handleVerifyOtpInline}
+                              disabled={
+                                verifyingOtp ||
+                                sendingOtp ||
+                                loading ||
+                                otpVerifiedForCurrentEmail ||
+                                otp.replace(/\D/g, '').length !== 6
+                              }
+                              className={`shrink-0 min-h-[46px] px-4 rounded-xl font-bold text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed ${
+                                otpVerifiedForCurrentEmail
+                                  ? 'bg-emerald-500/20 border border-emerald-500/50 text-emerald-300'
+                                  : 'bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-60'
+                              }`}
+                            >
+                              {otpVerifiedForCurrentEmail ? (
+                                <>
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>Verified</span>
+                                </>
+                              ) : verifyingOtp ? (
+                                <>
+                                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                                  <span>Verifying...</span>
+                                </>
+                              ) : (
+                                <span>Verify OTP</span>
+                              )}
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     )}
-                  </div>
-                  <div className="relative">
-                    <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-                    <input
-                      id="auth-password"
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      minLength={6}
-                      autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder={
-                        mode === 'signup' ? 'Create password (min 6 chars)' : 'Enter password'
-                      }
-                      className="w-full min-h-[46px] pl-10 pr-11 rounded-xl bg-[#0D1523] border border-slate-700 focus:border-amber-400 focus:outline-none text-sm text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword((prev) => !prev)}
-                      aria-label={showPassword ? 'Hide password' : 'Show password'}
-                      className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
+
+                    {otpInfoMsg && mode === 'signup' && verifyMethod === 'otp' && (
+                      <div className="bg-emerald-500/10 border border-emerald-500/35 rounded-xl p-3 flex items-start gap-2.5 text-xs text-emerald-200 leading-relaxed">
+                        <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                        <span>{otpInfoMsg}</span>
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="auth-password"
+                          className="block text-xs font-semibold text-slate-300"
+                        >
+                          Password
+                        </label>
+                        {mode === 'login' && (
+                          <button
+                            type="button"
+                            onClick={() => switchMode('reset')}
+                            className="text-xs font-bold text-amber-400 hover:text-amber-300 cursor-pointer"
+                          >
+                            Forgot Password?
+                          </button>
+                        )}
+                      </div>
+                      <div className="relative">
+                        <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                        <input
+                          id="auth-password"
+                          type={showPassword ? 'text' : 'password'}
+                          required
+                          minLength={6}
+                          autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                          value={password}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder={
+                            mode === 'signup' ? 'Create password (min 6 chars)' : 'Enter password'
+                          }
+                          className="w-full min-h-[46px] pl-10 pr-11 rounded-xl bg-[#0D1523] border border-slate-700 focus:border-amber-400 focus:outline-none text-sm text-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((prev) => !prev)}
+                          aria-label={showPassword ? 'Hide password' : 'Show password'}
+                          className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
+                        >
+                          {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+                  </>
+                )}
 
                 {errorMsg && (
                   <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed">
@@ -714,13 +962,21 @@ export function LoginView({
 
                 <button
                   type="submit"
-                  disabled={loading || sendingOtp || verifyingOtp}
+                  disabled={loading || sendingOtp || verifyingOtp || sendingPhoneOtp}
                   className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm sm:text-base transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   {loading
-                    ? mode === 'signup' && verifyMethod === 'otp' && !otpVerifiedForCurrentEmail
+                    ? isPhoneMode
+                      ? 'Verifying OTP...'
+                      : mode === 'signup' && verifyMethod === 'otp' && !otpVerifiedForCurrentEmail
                       ? 'Verifying OTP...'
                       : 'Please wait...'
+                    : isPhoneMode
+                    ? phoneOtpSentForCurrent
+                      ? mode === 'signup'
+                        ? 'Verify OTP & Create Account'
+                        : 'Verify OTP & Login'
+                      : 'Send SMS OTP'
                     : mode === 'signup'
                     ? verifyMethod === 'link' || otpVerifiedForCurrentEmail
                       ? 'Create Account'
