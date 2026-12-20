@@ -173,14 +173,27 @@ function verifyAndConsumeToken(token: string, expectedEmail: string): boolean {
   return true;
 }
 
+function stripEnvQuotes(raw: string | undefined): string {
+  const trimmed = (raw || '').trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function getEmailProviderConfig() {
-  const resendKey = process.env.RESEND_API_KEY?.trim() || '';
-  const smtpUser = process.env.SMTP_USER?.trim() || '';
+  const resendKey = stripEnvQuotes(process.env.RESEND_API_KEY);
+  const smtpUser = stripEnvQuotes(process.env.SMTP_USER);
   // Strip accidental spaces from Google's 16-letter App Password display format
-  const smtpPass = (process.env.SMTP_PASS || '').replace(/\s+/g, '');
-  const smtpHost = process.env.SMTP_HOST?.trim() || 'smtp.gmail.com';
-  const smtpPort = Number(process.env.SMTP_PORT || 465);
-  const smtpFrom = process.env.SMTP_FROM?.trim() || '';
+  const smtpPass = stripEnvQuotes(process.env.SMTP_PASS).replace(/\s+/g, '');
+  const smtpHost = stripEnvQuotes(process.env.SMTP_HOST) || 'smtp.gmail.com';
+  const smtpPortRaw = Number(stripEnvQuotes(process.env.SMTP_PORT) || 465);
+  const smtpPort = Number.isFinite(smtpPortRaw) && smtpPortRaw > 0 ? smtpPortRaw : 465;
+  const smtpFrom = stripEnvQuotes(process.env.SMTP_FROM);
 
   if (resendKey) {
     return {
@@ -193,7 +206,7 @@ function getEmailProviderConfig() {
     return {
       mode: 'smtp' as const,
       smtpHost,
-      smtpPort: Number.isFinite(smtpPort) ? smtpPort : 465,
+      smtpPort,
       smtpUser,
       smtpPass,
       from: smtpFrom || `BattleX <${smtpUser}>`,
@@ -275,6 +288,9 @@ async function sendOtpEmail(toEmail: string, otp: string): Promise<void> {
     host: config.smtpHost,
     port: config.smtpPort,
     secure: config.smtpPort === 465,
+    connectionTimeout: 10000,
+    greetingTimeout: 10000,
+    socketTimeout: 15000,
     auth: {
       user: config.smtpUser,
       pass: config.smtpPass,
@@ -288,6 +304,75 @@ async function sendOtpEmail(toEmail: string, otp: string): Promise<void> {
     text,
     html,
   });
+}
+
+function classifyEmailError(
+  sendErr: unknown,
+  provider: 'smtp' | 'resend'
+): { code: string; userMessage: string } {
+  const errObj = sendErr as {
+    code?: string;
+    responseCode?: number;
+    command?: string;
+    message?: string;
+  };
+  const msg = String(errObj?.message || '');
+  const code = String(errObj?.code || '');
+  const responseCode = Number(errObj?.responseCode || 0);
+
+  if (provider === 'resend') {
+    if (msg.includes('EMAIL_SEND_FAILED:401')) {
+      return {
+        code: 'RESEND_UNAUTHORIZED',
+        userMessage:
+          'RESEND_API_KEY galat ya expired hai. Resend dashboard se nayi API key banakar AI Studio Secrets mein update karein.',
+      };
+    }
+    if (msg.includes('EMAIL_SEND_FAILED:403')) {
+      return {
+        code: 'RESEND_DOMAIN_REQUIRED',
+        userMessage:
+          'Resend free sender (onboarding@resend.dev) se sirf aapke Resend account email par OTP ja sakti hai. Sabhi users ko OTP bhejne ke liye Resend mein apna domain verify karein ya Gmail SMTP_USER + SMTP_PASS use karein.',
+      };
+    }
+    if (msg.includes('EMAIL_SEND_FAILED:422')) {
+      return {
+        code: 'RESEND_INVALID_FROM',
+        userMessage:
+          'Resend sender address (SMTP_FROM) invalid hai. Verified domain email set karein ya SMTP_FROM ko blank chhod dein.',
+      };
+    }
+    return {
+      code: 'RESEND_SEND_FAILED',
+      userMessage: 'Resend API se OTP send nahi ho paya. API key aur sender domain check karein.',
+    };
+  }
+
+  if (code === 'EAUTH' || responseCode === 535 || responseCode === 534 || msg.includes('535')) {
+    return {
+      code: 'SMTP_AUTH_FAILED',
+      userMessage:
+        'Gmail SMTP login fail hua (535). SMTP_PASS mein normal Gmail password nahi, Google Account → 2-Step Verification → App passwords se banaya hua 16-letter App Password dalein.',
+    };
+  }
+  if (
+    code === 'ETIMEDOUT' ||
+    code === 'ECONNECTION' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ESOCKET' ||
+    code === 'ENOTFOUND'
+  ) {
+    return {
+      code: `SMTP_${code}`,
+      userMessage:
+        'SMTP mail server se connection nahi ban paya. SMTP_HOST / SMTP_PORT check karein ya RESEND_API_KEY use karein.',
+    };
+  }
+  return {
+    code: responseCode ? `SMTP_${responseCode}` : code || 'SMTP_SEND_FAILED',
+    userMessage:
+      'OTP email send nahi ho paya. Please check karein ki SMTP_USER, 16-letter SMTP_PASS (App Password) aur SMTP_HOST sahi hain.',
+  };
 }
 
 async function startServer(): Promise<void> {
@@ -304,7 +389,7 @@ async function startServer(): Promise<void> {
 
   app.get('/api/auth/otp-config', (_req: Request, res: Response) => {
     const cfg = getEmailProviderConfig();
-    res.json({ configured: cfg.mode !== 'none' });
+    res.json({ configured: cfg.mode !== 'none', provider: cfg.mode });
   });
 
   app.post('/api/auth/send-email-otp', async (req: Request, res: Response) => {
@@ -366,11 +451,16 @@ async function startServer(): Promise<void> {
         await sendOtpEmail(email, otp);
       } catch (sendErr) {
         otpStore.delete(email);
-        const message = sendErr instanceof Error ? sendErr.message : '';
-        console.error('OTP email delivery failed:', message.slice(0, 160));
+        const classified = classifyEmailError(sendErr, cfg.mode);
+        console.error(
+          'OTP email delivery failed:',
+          cfg.mode,
+          classified.code
+        );
         res.status(502).json({
-          error:
-            'OTP email send nahi ho paya. Please check karein ki SMTP_USER aur 16-letter App Password (SMTP_PASS) sahi hai ya RESEND_API_KEY valid hai.',
+          code: classified.code,
+          provider: cfg.mode,
+          error: classified.userMessage,
         });
         return;
       }
