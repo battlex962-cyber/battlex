@@ -296,13 +296,84 @@ service cloud.firestore {
     }
 
     function isValidJoinedContestMarker(data, userId, contestId) {
-      return data.keys().hasAll(['userId', 'contestId', 'createdAt']) &&
-        data.keys().hasOnly(['userId', 'contestId', 'createdAt']) &&
+      return data.keys().hasAll([
+          'userId',
+          'contestId',
+          'entryId',
+          'slotDocId',
+          'txId',
+          'paidAmount',
+          'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'userId',
+          'contestId',
+          'entryId',
+          'slotDocId',
+          'txId',
+          'paidAmount',
+          'createdAt'
+        ]) &&
         data.userId is string && data.userId == request.auth.uid && data.userId == userId &&
         data.contestId is string && data.contestId == contestId &&
         data.contestId.size() >= 1 && data.contestId.size() <= 32 &&
         data.contestId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        isValidId(data.entryId) &&
+        isValidId(data.slotDocId) &&
+        isValidId(data.txId) &&
+        data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= 1000000 &&
         data.createdAt is timestamp;
+    }
+
+    function hasValidPaidJoinDocs(marker, userId, contestId) {
+      return marker.userId == userId &&
+        marker.contestId == contestId &&
+        exists(/databases/$(database)/documents/users/$(userId)/entries/$(marker.entryId)) &&
+        exists(/databases/$(database)/documents/contestSlots/$(marker.slotDocId)) &&
+        exists(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)) &&
+        get(/databases/$(database)/documents/users/$(userId)/entries/$(marker.entryId)).data.userId == userId &&
+        get(/databases/$(database)/documents/users/$(userId)/entries/$(marker.entryId)).data.contestId == contestId &&
+        get(/databases/$(database)/documents/contestSlots/$(marker.slotDocId)).data.userId == userId &&
+        get(/databases/$(database)/documents/contestSlots/$(marker.slotDocId)).data.contestId == contestId &&
+        get(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)).data.userId == userId &&
+        get(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)).data.contestId == contestId &&
+        get(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)).data.type == 'debit' &&
+        get(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)).data.amount >=
+          get(/databases/$(database)/documents/users/$(userId)/entries/$(marker.entryId)).data.entryFee;
+    }
+
+    function hasValidPaidJoinProof(userId, contestId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/joinedContests/$(contestId)) &&
+        hasValidPaidJoinDocs(
+          get(/databases/$(database)/documents/users/$(userId)/joinedContests/$(contestId)).data,
+          userId,
+          contestId
+        );
+    }
+
+    function hasValidPaidJoinProofAfter(marker, userId, contestId) {
+      return existsAfter(/databases/$(database)/documents/users/$(userId)/entries/$(marker.entryId)) &&
+        existsAfter(/databases/$(database)/documents/contestSlots/$(marker.slotDocId)) &&
+        existsAfter(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)) &&
+        getAfter(/databases/$(database)/documents/users/$(userId)/entries/$(marker.entryId)).data.userId == userId &&
+        getAfter(/databases/$(database)/documents/users/$(userId)/entries/$(marker.entryId)).data.contestId == contestId &&
+        getAfter(/databases/$(database)/documents/contestSlots/$(marker.slotDocId)).data.userId == userId &&
+        getAfter(/databases/$(database)/documents/contestSlots/$(marker.slotDocId)).data.contestId == contestId &&
+        getAfter(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)).data.userId == userId &&
+        getAfter(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)).data.contestId == contestId &&
+        getAfter(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)).data.type == 'debit' &&
+        getAfter(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)).data.amount == marker.paidAmount &&
+        getAfter(/databases/$(database)/documents/users/$(userId)/transactions/$(marker.txId)).data.amount >=
+          getAfter(/databases/$(database)/documents/users/$(userId)/entries/$(marker.entryId)).data.entryFee &&
+        exists(/databases/$(database)/documents/users/$(userId)) &&
+        (
+          getAfter(/databases/$(database)/documents/users/$(userId)).data.depositBalance +
+          getAfter(/databases/$(database)/documents/users/$(userId)).data.winBalance
+        ) <= (
+          get(/databases/$(database)/documents/users/$(userId)).data.depositBalance +
+          get(/databases/$(database)/documents/users/$(userId)).data.winBalance -
+          marker.paidAmount
+        );
     }
 
     function isValidContestRoom(data, contestId) {
@@ -644,7 +715,8 @@ service cloud.firestore {
         allow create: if isValidId(userId) && isValidId(contestId) && isVerifiedUser() && isOwner(userId) &&
           isValidJoinedContestMarker(incoming(), userId, contestId) &&
           incoming().createdAt == request.time &&
-          existsAfter(/databases/$(database)/documents/users/$(userId));
+          existsAfter(/databases/$(database)/documents/users/$(userId)) &&
+          hasValidPaidJoinProofAfter(incoming(), userId, contestId);
         allow update, delete: if false;
       }
 
@@ -657,7 +729,11 @@ service cloud.firestore {
           incoming().createdBy == request.auth.uid &&
           incoming().unread == true &&
           incoming().createdAt == request.time &&
-          exists(/databases/$(database)/documents/users/$(userId));
+          exists(/databases/$(database)/documents/users/$(userId)) &&
+          (
+            (incoming().roomId == '' && incoming().roomPass == '') ||
+            (incoming().contestId != '' && hasValidPaidJoinProof(userId, incoming().contestId))
+          );
         allow update: if isValidId(userId) && isValidId(notificationId) && isOwner(userId) &&
           isValidUserNotification(incoming(), userId) &&
           incoming().userId == existing().userId &&
@@ -674,11 +750,11 @@ service cloud.firestore {
       }
     }
 
-    // Contest Room ID & Password (readable only by joined players or Admin; writable only by Admin)
+    // Contest Room ID & Password (readable only by joined & paid players or Admin; writable only by Admin)
     match /contestRooms/{contestId} {
       allow get: if isValidId(contestId) && isSignedIn() && (
         isAdmin() ||
-        exists(/databases/$(database)/documents/users/$(request.auth.uid)/joinedContests/$(contestId))
+        hasValidPaidJoinProof(request.auth.uid, contestId)
       );
       allow list: if isAdmin();
       allow create, update: if isValidId(contestId) && isAdmin() &&

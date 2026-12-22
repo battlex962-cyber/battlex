@@ -210,6 +210,39 @@ function BattleXAppContent() {
     return isAdminUser(authUser);
   }, [authUser, adminCheckedUid, resolvedIsAdmin]);
 
+  // Verify user both joined a contest AND paid its entry fee (or it is a free match)
+  const paidContestIds = useMemo(() => {
+    const debitByContest = new Map<string, number>();
+    for (const tx of transactions) {
+      if (tx.type === 'debit' && tx.contestId) {
+        debitByContest.set(
+          tx.contestId,
+          (debitByContest.get(tx.contestId) || 0) + Number(tx.amount || 0)
+        );
+      }
+    }
+    const allowed = new Set<string>();
+    for (const entry of myEntries) {
+      const fee = Number(entry.entryFee || 0);
+      const paid = debitByContest.get(entry.contestId) || 0;
+      if (fee === 0 || paid >= fee) {
+        allowed.add(entry.contestId);
+      }
+    }
+    return allowed;
+  }, [myEntries, transactions]);
+
+  const authorizedRoomMap = useMemo(() => {
+    if (isAdmin) return roomMap;
+    const filtered: Record<string, RoomCredential> = {};
+    for (const [contestId, room] of Object.entries(roomMap)) {
+      if (paidContestIds.has(contestId)) {
+        filtered[contestId] = room;
+      }
+    }
+    return filtered;
+  }, [isAdmin, roomMap, paidContestIds]);
+
   const mergedContests = useMemo(
     () =>
       contests.map((c) => {
@@ -219,7 +252,7 @@ function BattleXAppContent() {
           scheduleOverride: sched,
           nowMs,
         });
-        const room = roomMap[cycle.cycleId];
+        const room = authorizedRoomMap[cycle.cycleId];
         const liveSlots = slotsByContest[cycle.cycleId] ?? [];
         const filledSpots = Math.min(c.totalSpots, liveSlots.length);
         const pricing = pricingMap[c.id];
@@ -256,7 +289,7 @@ function BattleXAppContent() {
           ...(publishedResult ? { winnerSummary: publishedResult.winnerSummary } : {}),
         };
       }),
-    [contests, roomMap, schedulesMap, pricingMap, slotsByContest, resultsMap, nowMs]
+    [contests, authorizedRoomMap, schedulesMap, pricingMap, slotsByContest, resultsMap, nowMs]
   );
 
   const historicalResultContests = useMemo<Contest[]>(() => {
@@ -269,7 +302,7 @@ function BattleXAppContent() {
           mergedContests.find((c) => c.id === baseId) ||
           contests.find((c) => c.id === baseId);
         const histSlots = slotsByContest[res.contestId] ?? [];
-        const histRoom = roomMap[res.contestId];
+        const histRoom = authorizedRoomMap[res.contestId];
         return {
           id: template?.id ?? (res.displayContestId || baseId),
           cycleId: res.contestId,
@@ -305,14 +338,14 @@ function BattleXAppContent() {
           winnerSummary: res.winnerSummary,
         };
       });
-  }, [resultsMap, mergedContests, contests, slotsByContest, roomMap]);
+  }, [resultsMap, mergedContests, contests, slotsByContest, authorizedRoomMap]);
 
   const myMatchContests = useMemo(
     () =>
       buildMyMatchContests({
         activeContests: mergedContests,
         myEntries,
-        roomMap,
+        roomMap: authorizedRoomMap,
         slotsByContest,
         nowMs,
       }).map((c) => {
@@ -326,7 +359,7 @@ function BattleXAppContent() {
             }
           : c;
       }),
-    [mergedContests, myEntries, roomMap, slotsByContest, resultsMap, nowMs]
+    [mergedContests, myEntries, authorizedRoomMap, slotsByContest, resultsMap, nowMs]
   );
 
   const showToast = (msg: string) => {
@@ -611,12 +644,8 @@ function BattleXAppContent() {
       mergedContests.find((c) => c.cycleId === routeContestId || c.id === routeContestId) ||
       myMatchContests.find((c) => c.cycleId === routeContestId || c.id === routeContestId);
     const targetCycleId = matched?.cycleId || routeContestId;
-    const hasJoined = myEntries.some(
-      (e) =>
-        e.contestId === targetCycleId ||
-        (matched && e.contestId === matched.id && e.scheduleLabel === matched.scheduleLabel)
-    );
-    if (!hasJoined && !isAdmin) return;
+    const hasPaidJoin = paidContestIds.has(targetCycleId);
+    if (!hasPaidJoin && !isAdmin) return;
 
     const unsub = subscribeContestRoomDetails(targetCycleId, (room) => {
       setRoomMap((prev) => {
@@ -631,7 +660,7 @@ function BattleXAppContent() {
     });
 
     return () => unsub();
-  }, [authUser, currentRoute, myEntries, isAdmin, mergedContests, myMatchContests]);
+  }, [authUser, currentRoute, paidContestIds, isAdmin, mergedContests, myMatchContests]);
 
   // Subscribe in real time to Official Result Winners when viewing contestDetails
   useEffect(() => {
@@ -713,7 +742,11 @@ function BattleXAppContent() {
     return sendGmailOtp(email);
   };
 
-  const handleVerifyGmailOtp = async (params: { email: string; otp: string }) => {
+  const handleVerifyGmailOtp = async (params: {
+    email: string;
+    otp: string;
+    otpChallenge?: string;
+  }) => {
     return verifyGmailOtp(params);
   };
 
@@ -1225,7 +1258,7 @@ function BattleXAppContent() {
             contest={contest}
             myEntry={myEntry}
             myContestEntries={myContestEntries}
-            roomCredentials={roomMap[cKey] || null}
+            roomCredentials={authorizedRoomMap[cKey] || null}
             contestResult={resultsMap[cKey] || null}
             resultWinners={activeContestWinners}
             usersList={adminUsers}

@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Request, Response } from 'express';
 import nodemailer from 'nodemailer';
+import type { TransportOptions } from 'nodemailer';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,14 +19,27 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const OTP_TTL_MS = 10 * 60 * 1000;
 const RESEND_COOLDOWN_MS = 60 * 1000;
 const SEND_WINDOW_MS = 15 * 60 * 1000;
-const MAX_SENDS_PER_EMAIL = 5;
-const MAX_SENDS_PER_IP = 15;
+const MAX_SENDS_PER_EMAIL = 8;
+const MAX_SENDS_PER_IP = 60;
 const MAX_VERIFY_ATTEMPTS = 5;
 const VERIFICATION_TOKEN_TTL_MS = 15 * 60 * 1000;
 const MAX_STORE_SIZE = 5000;
 
-const SIGNING_SECRET =
-  process.env.OTP_SIGNING_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const FALLBACK_RANDOM_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSigningSecret(): string {
+  const explicit = stripEnvQuotes(process.env.OTP_SIGNING_SECRET);
+  if (explicit) return explicit;
+  const seed = [
+    stripEnvQuotes(process.env.SMTP_USER).replace(/\s+/g, ''),
+    stripEnvQuotes(process.env.SMTP_PASS).replace(/\s+/g, ''),
+    stripEnvQuotes(process.env.RESEND_API_KEY),
+  ].join(':');
+  if (seed !== '::') {
+    return crypto.createHmac('sha256', 'battlex-otp-signing-v1').update(seed).digest('hex');
+  }
+  return FALLBACK_RANDOM_SECRET;
+}
 
 interface OtpRecord {
   hash: string;
@@ -39,10 +53,20 @@ interface RateBucket {
   timestamps: number[];
 }
 
+interface ChallengePayload {
+  email: string;
+  hash: string;
+  salt: string;
+  exp: number;
+  jti: string;
+}
+
 const otpStore = new Map<string, OtpRecord>();
 const emailSendLimits = new Map<string, RateBucket>();
 const ipSendLimits = new Map<string, RateBucket>();
 const consumedTokenJtis = new Map<string, number>();
+const consumedChallengeJtis = new Map<string, number>();
+const challengeAttempts = new Map<string, { count: number; exp: number }>();
 
 function cleanupExpiredStores(): void {
   const now = Date.now();
@@ -70,6 +94,16 @@ function cleanupExpiredStores(): void {
   for (const [jti, exp] of consumedTokenJtis) {
     if (exp <= now) {
       consumedTokenJtis.delete(jti);
+    }
+  }
+  for (const [jti, exp] of consumedChallengeJtis) {
+    if (exp <= now) {
+      consumedChallengeJtis.delete(jti);
+    }
+  }
+  for (const [jti, info] of challengeAttempts) {
+    if (info.exp <= now) {
+      challengeAttempts.delete(jti);
     }
   }
 }
@@ -121,6 +155,50 @@ function safeHexEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'));
 }
 
+function signOtpChallenge(payload: ChallengePayload): string {
+  const payloadB64 = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`challenge:${payloadB64}`)
+    .digest('base64url');
+  return `${payloadB64}.${sig}`;
+}
+
+function verifyOtpChallenge(token: string, expectedEmail: string): ChallengePayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return null;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(`challenge:${payloadB64}`)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sigB64, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  let parsed: Partial<ChallengePayload>;
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+  if (
+    typeof parsed.email !== 'string' ||
+    typeof parsed.hash !== 'string' ||
+    typeof parsed.salt !== 'string' ||
+    typeof parsed.exp !== 'number' ||
+    typeof parsed.jti !== 'string'
+  ) {
+    return null;
+  }
+  if (parsed.email !== expectedEmail) return null;
+  return parsed as ChallengePayload;
+}
+
 function signVerificationToken(email: string): string {
   const payloadObj = {
     email,
@@ -129,45 +207,58 @@ function signVerificationToken(email: string): string {
   };
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
   const sig = crypto
-    .createHmac('sha256', SIGNING_SECRET)
+    .createHmac('sha256', getSigningSecret())
     .update(payloadB64)
     .digest('base64url');
   return `${payloadB64}.${sig}`;
 }
 
-function verifyAndConsumeToken(token: string, expectedEmail: string): boolean {
+function verifyTokenPayload(
+  token: string,
+  expectedEmail: string
+): { email: string; exp: number; jti: string } | null {
   const parts = token.split('.');
-  if (parts.length !== 2) return false;
+  if (parts.length !== 2) return null;
   const [payloadB64, sigB64] = parts;
-  if (!payloadB64 || !sigB64) return false;
+  if (!payloadB64 || !sigB64) return null;
 
   const expectedSig = crypto
-    .createHmac('sha256', SIGNING_SECRET)
+    .createHmac('sha256', getSigningSecret())
     .update(payloadB64)
     .digest('base64url');
   const sigBuf = Buffer.from(sigB64, 'utf8');
   const expBuf = Buffer.from(expectedSig, 'utf8');
   if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    return false;
+    return null;
   }
 
   let parsed: { email?: unknown; exp?: unknown; jti?: unknown };
   try {
     parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
   } catch {
-    return false;
+    return null;
   }
   if (
     typeof parsed.email !== 'string' ||
     typeof parsed.exp !== 'number' ||
     typeof parsed.jti !== 'string'
   ) {
-    return false;
+    return null;
   }
-  if (parsed.exp <= Date.now()) return false;
-  if (parsed.email !== expectedEmail) return false;
-  if (consumedTokenJtis.has(parsed.jti)) return false;
+  if (parsed.exp <= Date.now()) return null;
+  if (parsed.email !== expectedEmail) return null;
+  if (consumedTokenJtis.has(parsed.jti)) return null;
 
+  return { email: parsed.email, exp: parsed.exp, jti: parsed.jti };
+}
+
+function verifyTokenValid(token: string, expectedEmail: string): boolean {
+  return verifyTokenPayload(token, expectedEmail) !== null;
+}
+
+function verifyAndConsumeToken(token: string, expectedEmail: string): boolean {
+  const parsed = verifyTokenPayload(token, expectedEmail);
+  if (!parsed) return false;
   consumedTokenJtis.set(parsed.jti, parsed.exp);
   return true;
 }
@@ -186,7 +277,7 @@ function stripEnvQuotes(raw: string | undefined): string {
 
 function getEmailProviderConfig() {
   const resendKey = stripEnvQuotes(process.env.RESEND_API_KEY);
-  const smtpUser = stripEnvQuotes(process.env.SMTP_USER);
+  const smtpUser = stripEnvQuotes(process.env.SMTP_USER).replace(/\s+/g, '');
   // Strip accidental spaces from Google's 16-letter App Password display format
   const smtpPass = stripEnvQuotes(process.env.SMTP_PASS).replace(/\s+/g, '');
   const smtpHost = stripEnvQuotes(process.env.SMTP_HOST) || 'smtp.gmail.com';
@@ -208,7 +299,7 @@ function getEmailProviderConfig() {
       smtpPort,
       smtpUser,
       smtpPass,
-      from: smtpFrom || `BattleX <${smtpUser}>`,
+      from: smtpFrom || ({ name: 'BattleX', address: smtpUser } as const),
     };
   }
   return { mode: 'none' as const };
@@ -282,34 +373,64 @@ async function sendOtpEmail(toEmail: string, otp: string): Promise<void> {
     return;
   }
 
-  const transporter = nodemailer.createTransport({
-    host: config.smtpHost,
-    port: config.smtpPort,
-    secure: config.smtpPort === 465,
-    connectionTimeout: 10000,
-    greetingTimeout: 10000,
-    socketTimeout: 15000,
-    auth: {
-      user: config.smtpUser,
-      pass: config.smtpPass,
-    },
-  });
+  const buildTransport = (port: number) =>
+    nodemailer.createTransport({
+      host: config.smtpHost,
+      port,
+      secure: port === 465,
+      requireTLS: port === 587,
+      family: 4,
+      connectionTimeout: 10000,
+      greetingTimeout: 10000,
+      socketTimeout: 15000,
+      auth: {
+        user: config.smtpUser,
+        pass: config.smtpPass,
+      },
+    } as TransportOptions);
 
-  const info = await transporter.sendMail({
-    from: config.from,
-    replyTo: config.smtpUser,
-    to: toEmail,
-    subject,
-    text,
-    html,
-  });
+  const sendViaPort = async (port: number) => {
+    const transporter = buildTransport(port);
+    try {
+      const info = await transporter.sendMail({
+        from: config.from,
+        replyTo: config.smtpUser,
+        to: toEmail,
+        envelope: {
+          from: config.smtpUser,
+          to: toEmail,
+        },
+        subject,
+        text,
+        html,
+      });
+      if (
+        !Array.isArray(info.accepted) ||
+        info.accepted.length === 0 ||
+        (Array.isArray(info.rejected) && info.rejected.length > 0)
+      ) {
+        throw new Error('SMTP_RECIPIENT_REJECTED');
+      }
+    } finally {
+      transporter.close();
+    }
+  };
 
-  if (
-    !Array.isArray(info.accepted) ||
-    info.accepted.length === 0 ||
-    (Array.isArray(info.rejected) && info.rejected.length > 0)
-  ) {
-    throw new Error('SMTP_RECIPIENT_REJECTED');
+  try {
+    await sendViaPort(config.smtpPort);
+  } catch (primaryErr) {
+    const errCode = String((primaryErr as { code?: string })?.code || '');
+    const isConnectionErr =
+      errCode === 'ETIMEDOUT' ||
+      errCode === 'ECONNECTION' ||
+      errCode === 'ECONNREFUSED' ||
+      errCode === 'ESOCKET';
+    const fallbackPort = config.smtpPort === 465 ? 587 : 465;
+    if (isConnectionErr && config.smtpHost.includes('gmail.com')) {
+      await sendViaPort(fallbackPort);
+      return;
+    }
+    throw primaryErr;
   }
 }
 
@@ -394,6 +515,12 @@ async function startServer(): Promise<void> {
     next();
   });
 
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    next();
+  });
+
   app.get('/api/auth/otp-config', (_req: Request, res: Response) => {
     const cfg = getEmailProviderConfig();
     res.json({ configured: cfg.mode !== 'none', provider: cfg.mode });
@@ -459,10 +586,12 @@ async function startServer(): Promise<void> {
       } catch (sendErr) {
         otpStore.delete(email);
         const classified = classifyEmailError(sendErr, cfg.mode);
+        const rawErr = sendErr as { responseCode?: number; code?: string };
         console.error(
           'OTP email delivery failed:',
           cfg.mode,
-          classified.code
+          classified.code,
+          rawErr?.responseCode || rawErr?.code || ''
         );
         res.status(502).json({
           code: classified.code,
@@ -472,10 +601,19 @@ async function startServer(): Promise<void> {
         return;
       }
 
+      const otpChallenge = signOtpChallenge({
+        email,
+        hash: record.hash,
+        salt: record.salt,
+        exp: record.expiresAt,
+        jti: crypto.randomBytes(16).toString('hex'),
+      });
+
       res.json({
         sent: true,
         expiresInSeconds: Math.floor(OTP_TTL_MS / 1000),
         resendAfterSeconds: Math.floor(RESEND_COOLDOWN_MS / 1000),
+        otpChallenge,
       });
     } catch {
       res.status(500).json({ error: 'Unable to send OTP right now. Please try again.' });
@@ -485,6 +623,8 @@ async function startServer(): Promise<void> {
   app.post('/api/auth/verify-email-otp', (req: Request, res: Response) => {
     const email = normalizeAndValidateEmail(req.body?.email);
     const rawOtp = typeof req.body?.otp === 'string' ? req.body.otp.replace(/\D/g, '') : '';
+    const challengeToken =
+      typeof req.body?.otpChallenge === 'string' ? req.body.otpChallenge.trim() : '';
 
     if (!email) {
       res.status(400).json({ error: 'Please enter a valid Gmail address.' });
@@ -492,6 +632,49 @@ async function startServer(): Promise<void> {
     }
     if (rawOtp.length !== 6) {
       res.status(400).json({ error: 'Please enter the 6-digit OTP sent to your Gmail.' });
+      return;
+    }
+
+    const challenge = challengeToken ? verifyOtpChallenge(challengeToken, email) : null;
+    if (challenge) {
+      if (consumedChallengeJtis.has(challenge.jti)) {
+        res.status(400).json({ error: 'This OTP has already been used. Please request a new OTP.' });
+        return;
+      }
+      if (challenge.exp <= Date.now()) {
+        res.status(400).json({ error: 'This OTP has expired. Please request a new OTP.' });
+        return;
+      }
+      const attemptState = challengeAttempts.get(challenge.jti) || { count: 0, exp: challenge.exp };
+      if (attemptState.count >= MAX_VERIFY_ATTEMPTS) {
+        res.status(429).json({ error: 'Too many wrong attempts. Please request a new OTP.' });
+        return;
+      }
+      const computedHash = hashOtp(rawOtp, challenge.salt);
+      if (!safeHexEqual(computedHash, challenge.hash)) {
+        attemptState.count += 1;
+        challengeAttempts.set(challenge.jti, attemptState);
+        const remaining = Math.max(0, MAX_VERIFY_ATTEMPTS - attemptState.count);
+        if (remaining === 0) {
+          consumedChallengeJtis.set(challenge.jti, challenge.exp);
+          otpStore.delete(email);
+          res.status(429).json({ error: 'Too many wrong attempts. Please request a new OTP.' });
+          return;
+        }
+        res.status(400).json({
+          error: `Invalid OTP. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`,
+        });
+        return;
+      }
+      consumedChallengeJtis.set(challenge.jti, challenge.exp);
+      challengeAttempts.delete(challenge.jti);
+      otpStore.delete(email);
+      const verificationToken = signVerificationToken(email);
+      res.json({
+        verified: true,
+        email,
+        verificationToken,
+      });
       return;
     }
 
@@ -537,6 +720,23 @@ async function startServer(): Promise<void> {
       email,
       verificationToken,
     });
+  });
+
+  app.post('/api/auth/check-verification-token', (req: Request, res: Response) => {
+    const email = normalizeAndValidateEmail(req.body?.email);
+    const token =
+      typeof req.body?.verificationToken === 'string' ? req.body.verificationToken.trim() : '';
+    if (!email || !token) {
+      res.status(400).json({ error: 'Missing email verification token.' });
+      return;
+    }
+    if (!verifyTokenValid(token, email)) {
+      res.status(403).json({
+        error: 'Gmail OTP verification expired or invalid. Please verify your Gmail again.',
+      });
+      return;
+    }
+    res.json({ valid: true, email });
   });
 
   app.post('/api/auth/consume-verification-token', (req: Request, res: Response) => {

@@ -24,10 +24,12 @@ interface LoginViewProps {
   onSendGmailOtp: (email: string) => Promise<{
     expiresInSeconds: number;
     resendAfterSeconds: number;
+    otpChallenge?: string;
   }>;
   onVerifyGmailOtp: (params: {
     email: string;
     otp: string;
+    otpChallenge?: string;
   }) => Promise<{ email: string; verificationToken: string }>;
   onEmailSignUp: (params: {
     username: string;
@@ -68,6 +70,7 @@ export function LoginView({
 
   const [otp, setOtp] = useState('');
   const [otpSentTo, setOtpSentTo] = useState('');
+  const [otpChallenge, setOtpChallenge] = useState('');
   const [resendCooldown, setResendCooldown] = useState(0);
   const [otpInfoMsg, setOtpInfoMsg] = useState('');
   const [sendingOtp, setSendingOtp] = useState(false);
@@ -80,6 +83,53 @@ export function LoginView({
 
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
+
+  const OTP_DRAFT_KEY = 'battlex_gmail_otp_draft_v1';
+
+  const clearOtpDraft = () => {
+    try {
+      sessionStorage.removeItem(OTP_DRAFT_KEY);
+    } catch {
+      // Ignore storage errors in private mode
+    }
+  };
+
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem(OTP_DRAFT_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw) as {
+        email?: string;
+        otpSentTo?: string;
+        otpChallenge?: string;
+        verifiedEmail?: string;
+        verificationToken?: string;
+        cooldownUntil?: number;
+        expiresAt?: number;
+      };
+      if (!saved.expiresAt || saved.expiresAt <= Date.now()) {
+        sessionStorage.removeItem(OTP_DRAFT_KEY);
+        return;
+      }
+      if (saved.email) setEmail(saved.email);
+      if (saved.otpSentTo) setOtpSentTo(saved.otpSentTo);
+      if (saved.otpChallenge) setOtpChallenge(saved.otpChallenge);
+      if (saved.verifiedEmail && saved.verificationToken) {
+        setVerifiedEmail(saved.verifiedEmail);
+        setVerificationToken(saved.verificationToken);
+        setOtpInfoMsg('Gmail verified! Ab apna password set karke Create Account click karein.');
+      } else if (saved.otpSentTo) {
+        setOtpInfoMsg(
+          `6-digit OTP ${saved.otpSentTo} par bhej diya gaya hai. Apna Inbox, Spam/Junk aur Promotions folder check karein.`
+        );
+      }
+      if (saved.cooldownUntil && saved.cooldownUntil > Date.now()) {
+        setResendCooldown(Math.ceil((saved.cooldownUntil - Date.now()) / 1000));
+      }
+    } catch {
+      // Ignore malformed draft
+    }
+  }, []);
 
   const cleanEmail = email.trim().toLowerCase();
 
@@ -103,8 +153,10 @@ export function LoginView({
     if (nextMode !== 'signup') {
       setOtp('');
       setOtpSentTo('');
+      setOtpChallenge('');
       setVerifiedEmail('');
       setVerificationToken('');
+      clearOtpDraft();
     }
     if (nextMode === 'reset') {
       setResetSent(false);
@@ -118,10 +170,12 @@ export function LoginView({
     setVerifyMethod(next);
     setOtp('');
     setOtpSentTo('');
+    setOtpChallenge('');
     setVerifiedEmail('');
     setVerificationToken('');
     setErrorMsg('');
     setOtpInfoMsg('');
+    clearOtpDraft();
   };
 
   const handleSendOtp = async () => {
@@ -138,14 +192,30 @@ export function LoginView({
     setSendingOtp(true);
     try {
       const result = await onSendGmailOtp(cleanEmail);
+      const nextChallenge = result.otpChallenge || '';
       setEmail(cleanEmail);
       setOtp('');
       setOtpSentTo(cleanEmail);
+      setOtpChallenge(nextChallenge);
       setVerifiedEmail('');
       setVerificationToken('');
       setResendCooldown(result.resendAfterSeconds);
+      try {
+        sessionStorage.setItem(
+          OTP_DRAFT_KEY,
+          JSON.stringify({
+            email: cleanEmail,
+            otpSentTo: cleanEmail,
+            otpChallenge: nextChallenge,
+            cooldownUntil: Date.now() + result.resendAfterSeconds * 1000,
+            expiresAt: Date.now() + result.expiresInSeconds * 1000,
+          })
+        );
+      } catch {
+        // Ignore storage errors
+      }
       setOtpInfoMsg(
-        `6-digit OTP ${cleanEmail} par bhej diya gaya hai. Apna Inbox aur Spam folder check karein.`
+        `6-digit OTP ${cleanEmail} par bhej diya gaya hai. Apna Inbox, Spam/Junk aur Promotions folder check karein.`
       );
     } catch (err) {
       setErrorMsg(
@@ -177,9 +247,24 @@ export function LoginView({
       const verified = await onVerifyGmailOtp({
         email: cleanEmail,
         otp: cleanOtp,
+        otpChallenge: otpChallenge || undefined,
       });
       setVerifiedEmail(verified.email);
       setVerificationToken(verified.verificationToken);
+      try {
+        sessionStorage.setItem(
+          OTP_DRAFT_KEY,
+          JSON.stringify({
+            email: verified.email,
+            otpSentTo: verified.email,
+            verifiedEmail: verified.email,
+            verificationToken: verified.verificationToken,
+            expiresAt: Date.now() + 14 * 60 * 1000,
+          })
+        );
+      } catch {
+        // Ignore storage errors
+      }
       setOtpInfoMsg('Gmail verified! Ab apna password set karke Create Account click karein.');
     } catch (err) {
       setErrorMsg(
@@ -198,10 +283,23 @@ export function LoginView({
     setLoading(true);
     try {
       if (mode === 'reset') {
-        await onResetPassword(resetEmail);
+        const cleanReset = resetEmail.trim().toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanReset)) {
+          throw new Error('Please enter a valid registered Gmail address.');
+        }
+        await onResetPassword(cleanReset);
         setResetSent(true);
       } else if (mode === 'signup') {
         if (verifyMethod === 'link') {
+          if (username.trim().length < 2) {
+            throw new Error('Please enter your name (at least 2 characters).');
+          }
+          if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+            throw new Error('Please enter a valid Gmail address.');
+          }
+          if (password.length < 6) {
+            throw new Error('Password must be at least 6 characters.');
+          }
           await onEmailSignUp({
             username,
             email,
@@ -227,6 +325,7 @@ export function LoginView({
               password,
               verificationToken,
             });
+            clearOtpDraft();
           } else {
             const cleanOtp = otp.replace(/\D/g, '');
             if (cleanOtp.length !== 6) {
@@ -235,6 +334,7 @@ export function LoginView({
             const verified = await onVerifyGmailOtp({
               email: cleanEmail,
               otp: cleanOtp,
+              otpChallenge: otpChallenge || undefined,
             });
             setVerifiedEmail(verified.email);
             setVerificationToken(verified.verificationToken);
@@ -244,9 +344,16 @@ export function LoginView({
               password,
               verificationToken: verified.verificationToken,
             });
+            clearOtpDraft();
           }
         }
       } else {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+          throw new Error('Please enter a valid Gmail address.');
+        }
+        if (!password) {
+          throw new Error('Please enter your password.');
+        }
         await onLogin({ email, password });
       }
     } catch (err) {
@@ -459,7 +566,7 @@ export function LoginView({
                 </div>
               </div>
 
-              <form onSubmit={handleSubmit} className="space-y-3.5">
+              <form onSubmit={handleSubmit} noValidate className="space-y-3.5">
                 {mode === 'signup' && (
                   <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#0B111E] border border-slate-800 rounded-xl">
                     <button
@@ -537,12 +644,15 @@ export function LoginView({
                               const nextLower = e.target.value.trim().toLowerCase();
                               if (otpSentTo && nextLower !== otpSentTo) {
                                 setOtpSentTo('');
+                                setOtpChallenge('');
                                 setOtp('');
                                 setOtpInfoMsg('');
+                                clearOtpDraft();
                               }
                               if (verifiedEmail && nextLower !== verifiedEmail) {
                                 setVerifiedEmail('');
                                 setVerificationToken('');
+                                clearOtpDraft();
                               }
                             }}
                             placeholder="yourname@gmail.com"

@@ -159,6 +159,7 @@ function looksLikePhoneHandle(value: string | undefined | null, phoneDigits?: st
 export async function sendGmailOtp(email: string): Promise<{
   expiresInSeconds: number;
   resendAfterSeconds: number;
+  otpChallenge?: string;
 }> {
   const cleanEmail = email.trim().toLowerCase().slice(0, 120);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.endsWith('@battlex.app')) {
@@ -181,6 +182,7 @@ export async function sendGmailOtp(email: string): Promise<{
     error?: string;
     expiresInSeconds?: number;
     resendAfterSeconds?: number;
+    otpChallenge?: string;
   } = {};
   try {
     data = rawText ? JSON.parse(rawText) : {};
@@ -195,12 +197,14 @@ export async function sendGmailOtp(email: string): Promise<{
   return {
     expiresInSeconds: Number(data.expiresInSeconds || 600),
     resendAfterSeconds: Number(data.resendAfterSeconds || 60),
+    otpChallenge: typeof data.otpChallenge === 'string' ? data.otpChallenge : undefined,
   };
 }
 
 export async function verifyGmailOtp(params: {
   email: string;
   otp: string;
+  otpChallenge?: string;
 }): Promise<{ email: string; verificationToken: string }> {
   const cleanEmail = params.email.trim().toLowerCase().slice(0, 120);
   const cleanOtp = params.otp.replace(/\D/g, '').slice(0, 6);
@@ -216,7 +220,11 @@ export async function verifyGmailOtp(params: {
     res = await fetch('/api/auth/verify-email-otp', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: cleanEmail, otp: cleanOtp }),
+      body: JSON.stringify({
+        email: cleanEmail,
+        otp: cleanOtp,
+        ...(params.otpChallenge ? { otpChallenge: params.otpChallenge } : {}),
+      }),
     });
   } catch {
     throw new Error('Network error while verifying OTP. Please try again.');
@@ -235,6 +243,29 @@ export async function verifyGmailOtp(params: {
     email: data.email || cleanEmail,
     verificationToken: data.verificationToken,
   };
+}
+
+async function checkGmailVerificationToken(
+  email: string,
+  verificationToken: string
+): Promise<void> {
+  let res: globalThis.Response;
+  try {
+    res = await fetch('/api/auth/check-verification-token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, verificationToken }),
+    });
+  } catch {
+    throw new Error('Network error while confirming Gmail verification. Please try again.');
+  }
+
+  const data = (await res.json().catch(() => ({}))) as { error?: string; valid?: boolean };
+  if (!res.ok || !data.valid) {
+    throw new Error(
+      data.error || 'Gmail OTP verification expired or invalid. Please verify again.'
+    );
+  }
 }
 
 async function consumeGmailVerificationToken(
@@ -282,7 +313,7 @@ export async function signUpWithEmail(params: {
     if (!params.verificationToken) {
       throw new Error('Please verify your Gmail address with OTP before creating an account.');
     }
-    await consumeGmailVerificationToken(cleanEmail, params.verificationToken);
+    await checkGmailVerificationToken(cleanEmail, params.verificationToken);
   }
 
   const normalizedHandle = displayName
@@ -311,6 +342,9 @@ export async function signUpWithEmail(params: {
 
   try {
     const cred = await createUserWithEmailAndPassword(auth, cleanEmail, params.password);
+    if (!params.useFirebaseVerificationLink && params.verificationToken) {
+      consumeGmailVerificationToken(cleanEmail, params.verificationToken).catch(() => {});
+    }
     await updateProfile(cred.user, { displayName });
     await ensureUserProfile(cred.user, {
       username: cleanUser,
@@ -1536,9 +1570,16 @@ export async function commitContestJoin(params: {
       });
 
       if (!joinedSnap.exists()) {
+        const firstSlot = slots[0];
+        const firstEntryId = `entry_${contestId}_${firstSlot.teamNumber}_${firstSlot.positionSlot}`;
+        const firstSlotDocId = `${contestId}_${firstSlot.teamNumber}_${firstSlot.positionSlot}`;
         tx.set(joinedRef, {
           userId: uid,
           contestId,
+          entryId: firstEntryId,
+          slotDocId: firstSlotDocId,
+          txId,
+          paidAmount: totalFee,
           createdAt: serverTimestamp(),
         });
       }

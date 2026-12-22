@@ -382,12 +382,33 @@
           "maxLength": 32,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
         },
+        "entryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "slotDocId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "txId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "paidAmount": {
+          "type": "number"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
         }
       },
-      "required": ["userId", "contestId", "createdAt"]
+      "required": ["userId", "contestId", "entryId", "slotDocId", "txId", "paidAmount", "createdAt"]
     },
     "ContestRoom": {
       "title": "ContestRoom",
