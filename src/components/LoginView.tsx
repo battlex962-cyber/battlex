@@ -774,7 +774,26 @@ export function LoginView({
                     {otpInfoMsg && mode === 'signup' && verifyMethod === 'otp' && (
                       <div className="bg-emerald-500/10 border border-emerald-500/35 rounded-xl p-3 flex items-start gap-2.5 text-xs text-emerald-200 leading-relaxed">
                         <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
-                        <span>{otpInfoMsg}</span>
+                        <div className="space-y-1">
+                          <p>{otpInfoMsg}</p>
+                          {otpSentForCurrentEmail && !otpVerifiedForCurrentEmail && (
+                            <p className="text-[11px] text-emerald-100/80">
+                              Code delayed? Gmail mein <strong>Spam / Junk</strong>,{' '}
+                              <strong>Promotions</strong> aur <strong>All Mail</strong> check
+                              karein, ya 60s ke baad <strong>Resend OTP</strong> dabayein.
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {errorMsg && mode === 'signup' && verifyMethod === 'otp' && (
+                      <div
+                        role="alert"
+                        className="bg-rose-500/10 border border-rose-500/35 rounded-xl p-3 flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed"
+                      >
+                        <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
+                        <span>{errorMsg}</span>
                       </div>
                     )}
 
@@ -823,8 +842,11 @@ export function LoginView({
                     </div>
                 </>
 
-                {errorMsg && (
-                  <div className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed">
+                {errorMsg && !(mode === 'signup' && verifyMethod === 'otp') && (
+                  <div
+                    role="alert"
+                    className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed"
+                  >
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>{errorMsg}</span>
                   </div>

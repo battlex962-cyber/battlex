@@ -3342,4 +3342,8 @@ export const FAQ_ITEMS = [
     q: 'How do Deposit Balance and Win Balance work?',
     a: 'Deposit Balance is used to enter paid contests. Match prizes and per-kill rewards go into Win Balance, which you can withdraw anytime.',
   },
+  {
+    q: 'I did not receive my Gmail OTP — what should I do?',
+    a: 'Check your Gmail Spam/Junk, Promotions, and All Mail folders (search for "BattleX"). Also verify there are no typos in your Gmail address. If the code is delayed past 60 seconds, tap Resend OTP next to your Gmail field or switch to the Email Link tab on the Sign Up screen.',
+  },
 ];

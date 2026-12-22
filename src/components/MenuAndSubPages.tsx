@@ -897,8 +897,68 @@ export function FaqView({ onBack }: { onBack: () => void }) {
         <h2 className="font-display text-xl sm:text-2xl font-bold text-white">FAQ</h2>
       </div>
 
-      <div className="max-w-2xl mx-auto space-y-3">
-        {FAQ_ITEMS.map((item, idx) => {
+      <div className="max-w-2xl mx-auto space-y-5">
+        <section
+          aria-labelledby="otp-help-heading"
+          className="bg-[#131C2E] border border-slate-800 rounded-2xl overflow-hidden"
+        >
+          <div className="px-5 py-4 border-b border-slate-800 flex items-start gap-3">
+            <span className="w-10 h-10 rounded-xl bg-[#0B345B] text-amber-400 flex items-center justify-center shrink-0">
+              <Mail className="w-5 h-5" />
+            </span>
+            <div className="min-w-0 space-y-0.5">
+              <h3
+                id="otp-help-heading"
+                className="font-display text-xl font-bold text-white leading-tight text-balance"
+              >
+                Gmail OTP Delayed or Not Received?
+              </h3>
+              <p className="text-xs text-slate-400">
+                Inbox · Spam / Junk · Promotions · Resend OTP
+              </p>
+            </div>
+          </div>
+
+          <ol className="px-5 py-4 space-y-3 text-xs sm:text-sm text-slate-200 leading-relaxed">
+            <li className="flex items-start gap-2.5">
+              <span className="font-mono text-xs font-bold text-amber-400 mt-0.5 tabular-nums shrink-0">
+                1.
+              </span>
+              <span>
+                Open Gmail and check your{' '}
+                <strong className="text-white font-semibold">Spam / Junk</strong>,{' '}
+                <strong className="text-white font-semibold">Promotions</strong>, and{' '}
+                <strong className="text-white font-semibold">All Mail</strong> folders. Search for{' '}
+                <strong className="text-white font-semibold">BattleX</strong> to locate the 6-digit
+                verification code quickly.
+              </span>
+            </li>
+            <li className="flex items-start gap-2.5">
+              <span className="font-mono text-xs font-bold text-amber-400 mt-0.5 tabular-nums shrink-0">
+                2.
+              </span>
+              <span>
+                Double-check the spelling of your Gmail address on the Sign Up form and make sure
+                your Gmail storage is not full.
+              </span>
+            </li>
+            <li className="flex items-start gap-2.5">
+              <span className="font-mono text-xs font-bold text-amber-400 mt-0.5 tabular-nums shrink-0">
+                3.
+              </span>
+              <span>
+                If the code is still delayed after 60 seconds, tap{' '}
+                <strong className="text-white font-semibold">Resend OTP</strong> beside the Gmail
+                field to request a fresh 6-digit code, or switch to the{' '}
+                <strong className="text-white font-semibold">Email Link</strong> tab to verify your
+                account directly.
+              </span>
+            </li>
+          </ol>
+        </section>
+
+        <div className="space-y-3">
+          {FAQ_ITEMS.map((item, idx) => {
           const isOpen = openIdx === idx;
           return (
             <div
@@ -925,6 +985,7 @@ export function FaqView({ onBack }: { onBack: () => void }) {
             </div>
           );
         })}
+        </div>
       </div>
     </div>
   );

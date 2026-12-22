@@ -380,6 +380,9 @@ async function sendOtpEmail(toEmail: string, otp: string): Promise<void> {
       secure: port === 465,
       requireTLS: port === 587,
       family: 4,
+      tls: {
+        servername: config.smtpHost,
+      },
       connectionTimeout: 10000,
       greetingTimeout: 10000,
       socketTimeout: 15000,
@@ -389,6 +392,10 @@ async function sendOtpEmail(toEmail: string, otp: string): Promise<void> {
       },
     } as TransportOptions);
 
+  const senderDomain = config.smtpUser.includes('@')
+    ? config.smtpUser.split('@')[1]
+    : 'gmail.com';
+
   const sendViaPort = async (port: number) => {
     const transporter = buildTransport(port);
     try {
@@ -396,6 +403,7 @@ async function sendOtpEmail(toEmail: string, otp: string): Promise<void> {
         from: config.from,
         replyTo: config.smtpUser,
         to: toEmail,
+        messageId: `<${crypto.randomUUID()}@${senderDomain}>`,
         envelope: {
           from: config.smtpUser,
           to: toEmail,
@@ -420,11 +428,16 @@ async function sendOtpEmail(toEmail: string, otp: string): Promise<void> {
     await sendViaPort(config.smtpPort);
   } catch (primaryErr) {
     const errCode = String((primaryErr as { code?: string })?.code || '');
+    const errMsg = String((primaryErr as { message?: string })?.message || '');
     const isConnectionErr =
       errCode === 'ETIMEDOUT' ||
       errCode === 'ECONNECTION' ||
       errCode === 'ECONNREFUSED' ||
-      errCode === 'ESOCKET';
+      errCode === 'ESOCKET' ||
+      errCode === 'ENETUNREACH' ||
+      errCode === 'EHOSTUNREACH' ||
+      errCode === 'EAI_AGAIN' ||
+      errMsg.includes('Greeting never received');
     const fallbackPort = config.smtpPort === 465 ? 587 : 465;
     if (isConnectionErr && config.smtpHost.includes('gmail.com')) {
       await sendViaPort(fallbackPort);
