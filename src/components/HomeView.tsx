@@ -17,15 +17,18 @@ import {
 import { ANNOUNCEMENT_TEXT, BATTLEX_ASSETS, GAME_CATEGORIES } from '../data/mockTournaments';
 import type { GameCategory } from '../types';
 import { CoinIcon } from './CoinBadge';
+import { DeviceAccessBanner, DeviceAccessCard } from './DeviceAccessSection';
 
 interface HomeViewProps {
   appName?: string;
+  apkDownloadUrl?: string;
   modeControls?: Record<string, boolean>;
   isAdmin?: boolean;
   onOpenMyMatches: (filter: 'ongoing' | 'upcoming' | 'resulted') => void;
   onOpenCategory: (categoryId: string) => void;
   onOpenGuide: () => void;
   onOpenFeedback: () => void;
+  onShowToast?: (message: string) => void;
   joinedCounts: { ongoing: number; upcoming: number; resulted: number };
 }
 
@@ -55,15 +58,45 @@ function CategoryEmblem({ type }: { type: GameCategory['emblemType'] }) {
 
 export function HomeView({
   appName = 'BattleX',
+  apkDownloadUrl = '',
   modeControls = {},
   isAdmin = false,
   onOpenMyMatches,
   onOpenCategory,
   onOpenGuide,
   onOpenFeedback,
+  onShowToast,
   joinedCounts,
 }: HomeViewProps) {
   const [bannerIndex, setBannerIndex] = useState(0);
+  const [linkCopied, setLinkCopied] = useState(false);
+
+  const handleCopySiteLink = () => {
+    const url = typeof window !== 'undefined' ? window.location.origin : '';
+    if (!url) return;
+    const markCopied = () => {
+      setLinkCopied(true);
+      onShowToast?.('Website link copied! Paste it in your PC or mobile browser.');
+      window.setTimeout(() => setLinkCopied(false), 2200);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard
+        .writeText(url)
+        .then(markCopied)
+        .catch(() => {
+          onShowToast?.('Could not copy automatically. Copy the link from your address bar.');
+        });
+    } else {
+      onShowToast?.('Copy the website link from your browser address bar.');
+    }
+  };
+
+  const handleJumpToDeviceGuide = () => {
+    const el = document.getElementById('pc-mobile-guide');
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
   const visibleCategories = GAME_CATEGORIES.filter(
     (cat) => isAdmin || modeControls[cat.id] !== false
@@ -224,6 +257,14 @@ export function HomeView({
         </div>
       </div>
 
+      {/* How to Open on PC & Mobile Banner */}
+      <DeviceAccessBanner
+        appName={appName}
+        copied={linkCopied}
+        onCopyLink={handleCopySiteLink}
+        onJumpToGuide={handleJumpToDeviceGuide}
+      />
+
       {/* Esports Games Grid */}
       <section className="space-y-3.5">
         <div className="flex items-baseline justify-between gap-4">
@@ -326,6 +367,14 @@ export function HomeView({
           </div>
         )}
       </section>
+
+      {/* Dedicated How to Open on PC & Mobile Instruction Card */}
+      <DeviceAccessCard
+        appName={appName}
+        apkDownloadUrl={apkDownloadUrl}
+        copied={linkCopied}
+        onCopyLink={handleCopySiteLink}
+      />
     </div>
   );
 }

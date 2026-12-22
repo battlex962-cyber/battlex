@@ -1147,6 +1147,7 @@ function BattleXAppContent() {
         return (
           <HomeView
             appName={branding.appName}
+            apkDownloadUrl={branding.apkDownloadUrl}
             modeControls={arenaControls.modes}
             isAdmin={isAdmin}
             onOpenMyMatches={(filter) => navigate({ name: 'myMatches', filter })}
@@ -1159,6 +1160,7 @@ function BattleXAppContent() {
             }}
             onOpenGuide={() => navigate({ name: 'infoPage', page: 'guide' })}
             onOpenFeedback={() => setShowFeedbackModal(true)}
+            onShowToast={showToast}
             joinedCounts={joinedCounts}
           />
         );
