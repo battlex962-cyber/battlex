@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   ShieldCheck,
   Swords,
@@ -16,6 +16,7 @@ import {
   KeyRound,
   AtSign,
   Phone,
+  RefreshCw,
 } from 'lucide-react';
 import { BattleXMark } from './CoinBadge';
 import { PWAInstallButton } from './AppDownloadUI';
@@ -30,6 +31,11 @@ interface LoginViewProps {
     password: string;
   }) => Promise<void>;
   onResetPassword: (email: string) => Promise<void>;
+  onVerifyResetCode?: (oobCode: string) => Promise<string>;
+  onConfirmResetPassword?: (oobCode: string, newPassword: string) => Promise<void>;
+  onClearResetLink?: () => void;
+  initialResetOobCode?: string;
+  resetSenderEmail?: string;
   onGoogleSignIn: () => Promise<void>;
   onContinueAsGuest?: () => void;
   isAdminPortal?: boolean;
@@ -37,18 +43,25 @@ interface LoginViewProps {
   apkDownloadUrl?: string;
 }
 
+const RESET_COOLDOWN_SEC = 45;
+
 export function LoginView({
   onLogin,
   onEmailSignUp,
   onResetPassword,
+  onVerifyResetCode,
+  onConfirmResetPassword,
+  onClearResetLink,
+  initialResetOobCode = '',
+  resetSenderEmail = '',
   onGoogleSignIn,
   onContinueAsGuest,
   isAdminPortal = false,
   appName = 'BattleX',
   apkDownloadUrl = '',
 }: LoginViewProps) {
-  const [mode, setMode] = useState<'login' | 'signup' | 'reset'>(
-    isAdminPortal ? 'login' : 'signup'
+  const [mode, setMode] = useState<'login' | 'signup' | 'reset' | 'confirmReset'>(
+    initialResetOobCode ? 'confirmReset' : isAdminPortal ? 'login' : 'signup'
   );
 
   const [fullName, setFullName] = useState('');
@@ -60,35 +73,133 @@ export function LoginView({
 
   const [resetEmail, setResetEmail] = useState('');
   const [resetSent, setResetSent] = useState(false);
+  const [resetCooldown, setResetCooldown] = useState(0);
+
+  const [resetOobCode, setResetOobCode] = useState(initialResetOobCode);
+  const [verifiedResetEmail, setVerifiedResetEmail] = useState('');
+  const [verifyingResetCode, setVerifyingResetCode] = useState(Boolean(initialResetOobCode));
+  const [resetLinkError, setResetLinkError] = useState('');
+  const [newResetPassword, setNewResetPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [showNewResetPassword, setShowNewResetPassword] = useState(false);
+  const [loginBannerMsg, setLoginBannerMsg] = useState('');
 
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
   const cleanEmail = email.trim().toLowerCase();
+  const isInvalidLoginError =
+    mode === 'login' &&
+    /invalid gmail|invalid.*password|wrong-password|invalid-credential/i.test(errorMsg);
 
-  const switchMode = (nextMode: 'login' | 'signup' | 'reset') => {
+  useEffect(() => {
+    if (resetCooldown <= 0) return;
+    const timer = window.setTimeout(() => {
+      setResetCooldown((sec) => Math.max(0, sec - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [resetCooldown]);
+
+  useEffect(() => {
+    if (!initialResetOobCode) return;
+    let active = true;
+    setResetOobCode(initialResetOobCode);
+    setMode('confirmReset');
+    setErrorMsg('');
+    setResetLinkError('');
+    setVerifyingResetCode(true);
+
+    if (!onVerifyResetCode) {
+      setVerifyingResetCode(false);
+      return;
+    }
+
+    onVerifyResetCode(initialResetOobCode)
+      .then((accountEmail) => {
+        if (!active) return;
+        setVerifiedResetEmail(accountEmail);
+        setResetEmail(accountEmail);
+        setEmail(accountEmail);
+      })
+      .catch((err) => {
+        if (!active) return;
+        setResetLinkError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'This password reset link is invalid or has expired.'
+        );
+      })
+      .finally(() => {
+        if (active) setVerifyingResetCode(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [initialResetOobCode, onVerifyResetCode]);
+
+  const switchMode = (nextMode: 'login' | 'signup' | 'reset' | 'confirmReset') => {
+    if (mode === 'confirmReset' && nextMode !== 'confirmReset') {
+      onClearResetLink?.();
+    }
     setMode(nextMode);
     setErrorMsg('');
+    if (nextMode !== 'login') {
+      setLoginBannerMsg('');
+    }
     if (nextMode === 'reset') {
       setResetSent(false);
+      setResetLinkError('');
       if (email.includes('@')) {
         setResetEmail(email.trim());
+      } else if (verifiedResetEmail.includes('@')) {
+        setResetEmail(verifiedResetEmail);
       }
+    } else if (nextMode === 'login' && resetEmail.includes('@')) {
+      setEmail(resetEmail.trim());
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg('');
+    setLoginBannerMsg('');
     setLoading(true);
     try {
-      if (mode === 'reset') {
+      if (mode === 'confirmReset') {
+        if (!onConfirmResetPassword) {
+          throw new Error('Password reset handler is unavailable. Please request a new link.');
+        }
+        if (newResetPassword.length < 6) {
+          throw new Error('New password must be at least 6 characters.');
+        }
+        if (newResetPassword !== confirmNewPassword) {
+          throw new Error('New password and Confirm password do not match.');
+        }
+        await onConfirmResetPassword(resetOobCode, newResetPassword);
+        const targetEmail = (verifiedResetEmail || resetEmail || email).trim().toLowerCase();
+        onClearResetLink?.();
+        setResetOobCode('');
+        setNewResetPassword('');
+        setConfirmNewPassword('');
+        setPassword('');
+        if (targetEmail) {
+          setEmail(targetEmail);
+        }
+        setMode('login');
+        setLoginBannerMsg('Password updated! Ab apna naya password daal kar login karein.');
+      } else if (mode === 'reset') {
         const cleanReset = resetEmail.trim().toLowerCase();
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanReset)) {
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanReset) || cleanReset.endsWith('@battlex.app')) {
           throw new Error('Please enter a valid registered Gmail address.');
         }
+        if (resetSent && resetCooldown > 0) {
+          throw new Error(`Please wait ${resetCooldown}s before requesting another reset link.`);
+        }
         await onResetPassword(cleanReset);
+        setResetEmail(cleanReset);
         setResetSent(true);
+        setResetCooldown(RESET_COOLDOWN_SEC);
       } else if (mode === 'signup') {
         const cleanName = fullName.trim();
         const cleanUsername = username
@@ -219,7 +330,133 @@ export function LoginView({
             </div>
           )}
 
-          {mode === 'reset' ? (
+          {mode === 'confirmReset' ? (
+            <div className="space-y-4">
+              <button
+                type="button"
+                onClick={() => switchMode('login')}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-400 hover:text-amber-300 cursor-pointer"
+              >
+                <ArrowLeft className="w-4 h-4" />
+                Back to Login
+              </button>
+
+              <div className="flex items-start gap-3">
+                <span className="w-10 h-10 rounded-xl bg-amber-500/15 border border-amber-400/30 text-amber-400 flex items-center justify-center shrink-0">
+                  <KeyRound className="w-5 h-5" />
+                </span>
+                <div>
+                  <h3 className="font-display text-2xl font-bold text-white">Set New Password</h3>
+                  <p className="text-xs sm:text-sm text-slate-400 mt-0.5">
+                    {verifiedResetEmail
+                      ? `Account: ${verifiedResetEmail}`
+                      : 'Create a strong new password for your account.'}
+                  </p>
+                </div>
+              </div>
+
+              {verifyingResetCode ? (
+                <div className="bg-[#0D1523] border border-slate-800 rounded-xl p-4 text-xs text-slate-300">
+                  Reset link verify ho raha hai...
+                </div>
+              ) : resetLinkError ? (
+                <div className="space-y-3">
+                  <div
+                    role="alert"
+                    className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3.5 flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{resetLinkError}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => switchMode('reset')}
+                    className="w-full min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm cursor-pointer"
+                  >
+                    Request New Reset Link
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleSubmit} noValidate className="space-y-3.5">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="confirm-reset-password"
+                      className="block text-xs font-semibold text-slate-300"
+                    >
+                      New Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="confirm-reset-password"
+                        type={showNewResetPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={newResetPassword}
+                        onChange={(e) => setNewResetPassword(e.target.value)}
+                        placeholder="Min 6 characters"
+                        className="w-full min-h-[46px] pl-10 pr-11 rounded-xl bg-[#0D1523] border border-slate-700 focus:border-amber-400 focus:outline-none text-sm text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewResetPassword((prev) => !prev)}
+                        aria-label={showNewResetPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-white cursor-pointer"
+                      >
+                        {showNewResetPassword ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="confirm-reset-password-repeat"
+                      className="block text-xs font-semibold text-slate-300"
+                    >
+                      Confirm New Password
+                    </label>
+                    <div className="relative">
+                      <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        id="confirm-reset-password-repeat"
+                        type={showNewResetPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        value={confirmNewPassword}
+                        onChange={(e) => setConfirmNewPassword(e.target.value)}
+                        placeholder="Re-enter new password"
+                        className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#0D1523] border border-slate-700 focus:border-amber-400 focus:outline-none text-sm text-white"
+                      />
+                    </div>
+                  </div>
+
+                  {errorMsg && (
+                    <div
+                      role="alert"
+                      className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed"
+                    >
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                      <span>{errorMsg}</span>
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm sm:text-base transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {loading ? 'Updating Password...' : 'Save New Password'}
+                  </button>
+                </form>
+              )}
+            </div>
+          ) : mode === 'reset' ? (
             <div className="space-y-4">
               <button
                 type="button"
@@ -243,11 +480,29 @@ export function LoginView({
                 </div>
               </div>
 
-              <form onSubmit={handleSubmit} className="space-y-3.5">
+              <form onSubmit={handleSubmit} noValidate className="space-y-3.5">
                 <div className="space-y-1.5">
-                  <label htmlFor="reset-email" className="block text-xs font-semibold text-slate-300">
-                    Registered Gmail Address
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="reset-email"
+                      className="block text-xs font-semibold text-slate-300"
+                    >
+                      Registered Gmail Address
+                    </label>
+                    {resetSent && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetSent(false);
+                          setResetCooldown(0);
+                          setErrorMsg('');
+                        }}
+                        className="text-xs font-semibold text-sky-400 hover:text-sky-300 cursor-pointer"
+                      >
+                        Change Email
+                      </button>
+                    )}
+                  </div>
                   <div className="relative">
                     <Mail className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
                     <input
@@ -255,10 +510,12 @@ export function LoginView({
                       type="email"
                       required
                       maxLength={120}
+                      autoComplete="email"
                       value={resetEmail}
                       onChange={(e) => {
                         setResetEmail(e.target.value);
                         setResetSent(false);
+                        setErrorMsg('');
                       }}
                       placeholder="yourname@gmail.com"
                       className="w-full min-h-[46px] pl-10 pr-3.5 rounded-xl bg-[#0D1523] border border-slate-700 focus:border-amber-400 focus:outline-none text-sm text-white"
@@ -269,7 +526,7 @@ export function LoginView({
                 {errorMsg && (
                   <div
                     role="alert"
-                    className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 flex items-start gap-2.5 text-xs text-rose-200"
+                    className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed"
                   >
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
                     <span>{errorMsg}</span>
@@ -277,29 +534,51 @@ export function LoginView({
                 )}
 
                 {resetSent && (
-                  <div className="bg-emerald-500/15 border border-emerald-500/40 rounded-xl p-3.5 flex items-start gap-2.5 text-xs text-emerald-200 leading-relaxed">
-                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
-                    <span>
-                      Agar <strong>{resetEmail.trim().toLowerCase()}</strong> par account hai, toh
-                      password reset link bhej diya gaya hai. Apna Inbox aur Spam folder check
-                      karke link se naya password create karein.
-                    </span>
+                  <div className="bg-emerald-500/15 border border-emerald-500/40 rounded-xl p-3.5 space-y-2 text-xs text-emerald-200 leading-relaxed">
+                    <div className="flex items-start gap-2.5">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                      <span>
+                        Agar <strong>{resetEmail.trim().toLowerCase()}</strong> par Email/Password
+                        account hai, toh password reset link bhej diya gaya hai.
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-emerald-100/90 pl-6">
+                      Email na dikhe toh Gmail ke <strong>Spam / Junk / Promotions</strong> ya{' '}
+                      <strong>All Mail</strong> folder mein check karein
+                      {resetSenderEmail ? (
+                        <>
+                          {' '}
+                          (sender: <strong className="break-all">{resetSenderEmail}</strong>)
+                        </>
+                      ) : null}
+                      .
+                    </p>
                   </div>
                 )}
 
                 <button
                   type="submit"
-                  disabled={loading}
-                  className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm sm:text-base transition-colors cursor-pointer disabled:opacity-60"
+                  disabled={loading || (resetSent && resetCooldown > 0)}
+                  className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm sm:text-base transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2"
                 >
-                  {loading ? 'Sending Reset Link...' : 'Send Password Reset Link'}
+                  {resetSent && !loading && <RefreshCw className="w-4 h-4" />}
+                  <span>
+                    {loading
+                      ? 'Sending Reset Link...'
+                      : resetSent
+                      ? resetCooldown > 0
+                        ? `Resend Reset Link (${resetCooldown}s)`
+                        : 'Resend Reset Link'
+                      : 'Send Password Reset Link'}
+                  </span>
                 </button>
               </form>
 
               <div className="bg-[#0D1523] border border-slate-800 rounded-xl p-3 text-[11px] text-slate-400 leading-relaxed">
-                Google se account banaya tha toh niche <strong>Continue with Google</strong> se
-                seedha login kar sakte hain. Login ke baad password badalna ho, toh{' '}
-                <strong>Menu → My Profile</strong> mein jakar naya password set karein.
+                Agar account <strong>Continue with Google</strong> se banaya tha toh reset email
+                nahi aayega — seedha niche <strong>Continue with Google</strong> se login karein.
+                Login ke baad password banana ho toh <strong>Menu → My Profile</strong> mein jakar
+                set kar sakte hain.
               </div>
             </div>
           ) : (
@@ -500,13 +779,31 @@ export function LoginView({
                   </div>
                 </div>
 
+                {loginBannerMsg && mode === 'login' && (
+                  <div className="bg-emerald-500/15 border border-emerald-500/40 rounded-xl p-3 flex items-start gap-2.5 text-xs text-emerald-200 leading-relaxed">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-400" />
+                    <span>{loginBannerMsg}</span>
+                  </div>
+                )}
+
                 {errorMsg && (
                   <div
                     role="alert"
                     className="bg-rose-500/10 border border-rose-500/30 rounded-xl p-3 flex items-start gap-2.5 text-xs text-rose-200 leading-relaxed"
                   >
                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                    <span>{errorMsg}</span>
+                    <div className="space-y-1">
+                      <div>{errorMsg}</div>
+                      {isInvalidLoginError && (
+                        <button
+                          type="button"
+                          onClick={() => switchMode('reset')}
+                          className="text-amber-300 hover:text-amber-200 font-bold underline underline-offset-2 cursor-pointer"
+                        >
+                          Forgot Password? Reset Link Bhejein
+                        </button>
+                      )}
+                    </div>
                   </div>
                 )}
 

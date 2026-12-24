@@ -6,6 +6,8 @@ import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   sendPasswordResetEmail,
+  verifyPasswordResetCode,
+  confirmPasswordReset,
   sendEmailVerification,
   EmailAuthProvider,
   reauthenticateWithCredential,
@@ -55,6 +57,7 @@ import {
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+export const authResetSenderEmail = `noreply@${firebaseConfig.authDomain}`;
 const googleProvider = new GoogleAuthProvider();
 
 export function handleFirestoreError(
@@ -114,7 +117,7 @@ function mapAuthError(err: unknown): string {
   if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
     return 'Invalid Gmail address or password.';
   }
-  if (code === 'auth/invalid-email') {
+  if (code === 'auth/invalid-email' || code === 'auth/missing-email') {
     return 'Please enter a valid Gmail address.';
   }
   if (code === 'auth/weak-password') {
@@ -123,6 +126,21 @@ function mapAuthError(err: unknown): string {
   if (code === 'auth/too-many-requests') {
     return 'Too many attempts. Please wait a few minutes and try again.';
   }
+  if (code === 'auth/expired-action-code') {
+    return 'This password reset link has expired. Please request a new reset link.';
+  }
+  if (code === 'auth/invalid-action-code') {
+    return 'This password reset link is invalid or already used. Please request a new one.';
+  }
+  if (code === 'auth/unauthorized-continue-uri' || code === 'auth/invalid-continue-uri') {
+    return 'Reset link domain is not authorized yet. Please try again shortly.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error. Please check your internet connection and try again.';
+  }
+  if (code === 'auth/user-disabled') {
+    return 'This account has been disabled. Please contact support.';
+  }
   if (code === 'auth/requires-recent-login') {
     return 'For security, please log out and log back in before updating your password.';
   }
@@ -130,7 +148,10 @@ function mapAuthError(err: unknown): string {
     return 'A password is already linked to this account.';
   }
   if (code === 'auth/operation-not-allowed') {
-    return 'This sign-in method must be enabled in Firebase Console -> Authentication -> Sign-in method.';
+    return 'Email/Password sign-in must be enabled in Firebase Console -> Authentication -> Sign-in method.';
+  }
+  if (code === 'auth/internal-error') {
+    return 'Could not connect to authentication service. Please try again.';
   }
   return err instanceof Error ? err.message : 'Authentication failed. Please try again.';
 }
@@ -250,14 +271,74 @@ export async function requestPasswordReset(email: string): Promise<void> {
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.endsWith('@battlex.app')) {
     throw new Error('Please enter a valid registered email address.');
   }
+  auth.languageCode = 'en';
+  const origin =
+    typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)
+      ? window.location.origin
+      : '';
   try {
-    await sendPasswordResetEmail(auth, cleanEmail);
+    if (origin) {
+      await sendPasswordResetEmail(auth, cleanEmail, {
+        url: origin,
+        handleCodeInApp: false,
+      });
+    } else {
+      await sendPasswordResetEmail(auth, cleanEmail);
+    }
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
     // Prevent email enumeration on user-not-found
     if (code === 'auth/user-not-found') {
       return;
     }
+    // If custom/preview domain isn't listed in Firebase Authorized Domains yet, retry without continueUrl
+    if (
+      origin &&
+      (code === 'auth/unauthorized-continue-uri' ||
+        code === 'auth/invalid-continue-uri' ||
+        code === 'auth/missing-continue-uri')
+    ) {
+      try {
+        await sendPasswordResetEmail(auth, cleanEmail);
+        return;
+      } catch (retryErr) {
+        const retryCode = (retryErr as { code?: string })?.code || '';
+        if (retryCode === 'auth/user-not-found') {
+          return;
+        }
+        throw new Error(mapAuthError(retryErr));
+      }
+    }
+    throw new Error(mapAuthError(err));
+  }
+}
+
+export async function verifyResetCode(oobCode: string): Promise<string> {
+  const cleanCode = oobCode.trim();
+  if (!cleanCode) {
+    throw new Error('Password reset link is missing or invalid.');
+  }
+  try {
+    return await verifyPasswordResetCode(auth, cleanCode);
+  } catch (err) {
+    throw new Error(mapAuthError(err));
+  }
+}
+
+export async function completePasswordReset(
+  oobCode: string,
+  newPassword: string
+): Promise<void> {
+  const cleanCode = oobCode.trim();
+  if (!cleanCode) {
+    throw new Error('Password reset link is missing or invalid.');
+  }
+  if (newPassword.length < 6) {
+    throw new Error('New password must be at least 6 characters.');
+  }
+  try {
+    await confirmPasswordReset(auth, cleanCode, newPassword);
+  } catch (err) {
     throw new Error(mapAuthError(err));
   }
 }

@@ -8,6 +8,9 @@ import {
   signInWithEmail,
   signUpWithEmail,
   requestPasswordReset,
+  verifyResetCode,
+  completePasswordReset,
+  authResetSenderEmail,
   changeAccountPassword,
   signOutUser,
   ensureUserProfile,
@@ -186,6 +189,29 @@ function BattleXAppContent() {
   const [arenaControls, setArenaControls] = useState<ArenaControlsState>(EMPTY_ARENA_CONTROLS);
   const [resultsMap, setResultsMap] = useState<Record<string, ContestResultSummary>>({});
   const [activeContestWinners, setActiveContestWinners] = useState<ContestResultWinnerRow[]>([]);
+  const [pendingResetOobCode, setPendingResetOobCode] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('mode') === 'resetPassword') {
+      return params.get('oobCode') || '';
+    }
+    return '';
+  });
+
+  const clearPendingResetLink = () => {
+    setPendingResetOobCode('');
+    if (typeof window !== 'undefined' && window.location.search) {
+      const params = new URLSearchParams(window.location.search);
+      params.delete('mode');
+      params.delete('oobCode');
+      params.delete('apiKey');
+      params.delete('lang');
+      params.delete('continueUrl');
+      const nextSearch = params.toString();
+      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  };
 
   useEffect(() => {
     const tick = () => setNowMs(Date.now());
@@ -1098,8 +1124,8 @@ function BattleXAppContent() {
     showToast(`Admin email updated to ${saved.adminEmail}!`);
   };
 
-  // Dedicated Login Page when unauthenticated (unless browsing guest or loading)
-  if (authReady && !authUser && (showLoginPage || !browsingAsGuest)) {
+  // Dedicated Login Page when unauthenticated (unless browsing guest or loading) or handling password reset link
+  if (pendingResetOobCode || (authReady && !authUser && (showLoginPage || !browsingAsGuest))) {
     return (
       <>
         <SplashOverlay appName={branding.appName} />
@@ -1107,15 +1133,27 @@ function BattleXAppContent() {
           isAdminPortal={adminPortalRequested}
           appName={branding.appName}
           apkDownloadUrl={branding.apkDownloadUrl}
+          resetSenderEmail={authResetSenderEmail}
+          initialResetOobCode={pendingResetOobCode}
           onLogin={handleLogin}
           onEmailSignUp={handleEmailSignUp}
           onResetPassword={handleResetPassword}
-          onGoogleSignIn={handleGoogleSignIn}
-          onContinueAsGuest={() => {
-            setAdminPortalRequested(false);
-            setBrowsingAsGuest(true);
-            setShowLoginPage(false);
+          onVerifyResetCode={verifyResetCode}
+          onConfirmResetPassword={async (code, nextPw) => {
+            await completePasswordReset(code, nextPw);
+            showToast('Password updated! Please log in with your new password.');
           }}
+          onClearResetLink={clearPendingResetLink}
+          onGoogleSignIn={handleGoogleSignIn}
+          onContinueAsGuest={
+            pendingResetOobCode
+              ? undefined
+              : () => {
+                  setAdminPortalRequested(false);
+                  setBrowsingAsGuest(true);
+                  setShowLoginPage(false);
+                }
+          }
         />
       </>
     );
@@ -1459,6 +1497,13 @@ function BattleXAppContent() {
                   : 'Password updated successfully!'
               );
             }}
+            onResetPassword={
+              authUser?.email
+                ? async () => {
+                    await handleResetPassword(authUser.email!);
+                  }
+                : undefined
+            }
           />
         );
 

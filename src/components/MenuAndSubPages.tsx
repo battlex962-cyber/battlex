@@ -348,6 +348,7 @@ export function ProfileView({
   onBack,
   onSave,
   onChangePassword,
+  onResetPassword,
 }: {
   profile: UserProfile;
   isSignedIn: boolean;
@@ -366,6 +367,7 @@ export function ProfileView({
     currentPassword?: string;
     newPassword: string;
   }) => Promise<void>;
+  onResetPassword?: () => Promise<void>;
 }) {
   const [username, setUsername] = useState(profile.username);
   const [inGameName, setInGameName] = useState(profile.inGameName);
@@ -380,6 +382,7 @@ export function ProfileView({
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [pwBusy, setPwBusy] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
   const [pwMsg, setPwMsg] = useState('');
   const [pwErr, setPwErr] = useState('');
 
@@ -431,6 +434,22 @@ export function ProfileView({
       setPwErr(err instanceof Error ? err.message : 'Could not update password.');
     } finally {
       setPwBusy(false);
+    }
+  };
+
+  const handleProfilePasswordReset = async () => {
+    if (!onResetPassword) return;
+    setPwErr('');
+    setPwMsg('');
+    setResetBusy(true);
+    try {
+      await onResetPassword();
+      setPwMsg('Password reset link bhej diya gaya hai! Apna Gmail Inbox aur Spam folder check karein.');
+      window.setTimeout(() => setPwMsg(''), 6000);
+    } catch (err) {
+      setPwErr(err instanceof Error ? err.message : 'Could not send reset link.');
+    } finally {
+      setResetBusy(false);
     }
   };
 
@@ -577,9 +596,21 @@ export function ProfileView({
 
           {hasPasswordProvider && (
             <div className="space-y-1.5">
-              <label className="block text-xs font-semibold text-slate-300">
-                Current Password
-              </label>
+              <div className="flex items-center justify-between gap-2">
+                <label className="block text-xs font-semibold text-slate-300">
+                  Current Password
+                </label>
+                {onResetPassword && (
+                  <button
+                    type="button"
+                    disabled={resetBusy}
+                    onClick={handleProfilePasswordReset}
+                    className="text-xs font-bold text-amber-400 hover:text-amber-300 cursor-pointer disabled:opacity-60"
+                  >
+                    {resetBusy ? 'Sending link...' : 'Forgot Password?'}
+                  </button>
+                )}
+              </div>
               <input
                 type="password"
                 required
