@@ -156,200 +156,66 @@ function looksLikePhoneHandle(value: string | undefined | null, phoneDigits?: st
   return false;
 }
 
-export async function sendGmailOtp(email: string): Promise<{
-  expiresInSeconds: number;
-  resendAfterSeconds: number;
-  otpChallenge?: string;
-}> {
-  const cleanEmail = email.trim().toLowerCase().slice(0, 120);
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.endsWith('@battlex.app')) {
-    throw new Error('Please enter a valid Gmail address.');
-  }
-
-  let res: globalThis.Response;
-  try {
-    res = await fetch('/api/auth/send-email-otp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: cleanEmail }),
-    });
-  } catch {
-    throw new Error('Network error while sending OTP. Please try again.');
-  }
-
-  const rawText = await res.text().catch(() => '');
-  let data: {
-    error?: string;
-    expiresInSeconds?: number;
-    resendAfterSeconds?: number;
-    otpChallenge?: string;
-  } = {};
-  try {
-    data = rawText ? JSON.parse(rawText) : {};
-  } catch {
-    throw new Error(
-      'OTP server response invalid. Please app ko Publish/refresh karein ya Email Link option use karein.'
-    );
-  }
-  if (!res.ok) {
-    throw new Error(data.error || 'Could not send OTP to your Gmail. Please try again.');
-  }
-  return {
-    expiresInSeconds: Number(data.expiresInSeconds || 600),
-    resendAfterSeconds: Number(data.resendAfterSeconds || 60),
-    otpChallenge: typeof data.otpChallenge === 'string' ? data.otpChallenge : undefined,
-  };
-}
-
-export async function verifyGmailOtp(params: {
-  email: string;
-  otp: string;
-  otpChallenge?: string;
-}): Promise<{ email: string; verificationToken: string }> {
-  const cleanEmail = params.email.trim().toLowerCase().slice(0, 120);
-  const cleanOtp = params.otp.replace(/\D/g, '').slice(0, 6);
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.endsWith('@battlex.app')) {
-    throw new Error('Please enter a valid Gmail address.');
-  }
-  if (cleanOtp.length !== 6) {
-    throw new Error('Please enter the 6-digit OTP sent to your Gmail.');
-  }
-
-  let res: globalThis.Response;
-  try {
-    res = await fetch('/api/auth/verify-email-otp', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: cleanEmail,
-        otp: cleanOtp,
-        ...(params.otpChallenge ? { otpChallenge: params.otpChallenge } : {}),
-      }),
-    });
-  } catch {
-    throw new Error('Network error while verifying OTP. Please try again.');
-  }
-
-  const data = (await res.json().catch(() => ({}))) as {
-    error?: string;
-    verified?: boolean;
-    email?: string;
-    verificationToken?: string;
-  };
-  if (!res.ok || !data.verified || !data.verificationToken) {
-    throw new Error(data.error || 'Invalid or expired OTP. Please try again.');
-  }
-  return {
-    email: data.email || cleanEmail,
-    verificationToken: data.verificationToken,
-  };
-}
-
-async function checkGmailVerificationToken(
-  email: string,
-  verificationToken: string
-): Promise<void> {
-  let res: globalThis.Response;
-  try {
-    res = await fetch('/api/auth/check-verification-token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, verificationToken }),
-    });
-  } catch {
-    throw new Error('Network error while confirming Gmail verification. Please try again.');
-  }
-
-  const data = (await res.json().catch(() => ({}))) as { error?: string; valid?: boolean };
-  if (!res.ok || !data.valid) {
-    throw new Error(
-      data.error || 'Gmail OTP verification expired or invalid. Please verify again.'
-    );
-  }
-}
-
-async function consumeGmailVerificationToken(
-  email: string,
-  verificationToken: string
-): Promise<void> {
-  let res: globalThis.Response;
-  try {
-    res = await fetch('/api/auth/consume-verification-token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, verificationToken }),
-    });
-  } catch {
-    throw new Error('Network error while confirming Gmail verification. Please try again.');
-  }
-
-  const data = (await res.json().catch(() => ({}))) as { error?: string; valid?: boolean };
-  if (!res.ok || !data.valid) {
-    throw new Error(
-      data.error || 'Gmail OTP verification expired or invalid. Please verify again.'
-    );
-  }
-}
-
 export async function signUpWithEmail(params: {
+  name?: string;
   username: string;
+  phoneNumber?: string;
   email: string;
   password: string;
-  verificationToken?: string;
-  useFirebaseVerificationLink?: boolean;
 }): Promise<User> {
   const cleanEmail = params.email.trim().toLowerCase().slice(0, 120);
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail) || cleanEmail.endsWith('@battlex.app')) {
     throw new Error('Please enter a valid Gmail address.');
   }
-  const displayName = params.username.trim().slice(0, 40);
+  const displayName = (params.name ?? params.username).trim().slice(0, 40);
   if (displayName.length < 2) {
     throw new Error('Please enter your name (at least 2 characters).');
+  }
+  const rawUsername = params.username
+    .trim()
+    .toLowerCase()
+    .replace(/^@+/, '')
+    .replace(/\s+/g, '_')
+    .replace(/[^a-z0-9_]/g, '')
+    .slice(0, 24);
+  if (rawUsername.length < 3) {
+    throw new Error('Username must be at least 3 characters (letters, numbers, or _).');
+  }
+  if (!/^[a-z0-9_]{3,24}$/.test(rawUsername)) {
+    throw new Error('Username can only contain letters, numbers, and underscores (_).');
+  }
+  const cleanPhone = normalizePhoneDigits(params.phoneNumber || '').slice(0, 15);
+  if (params.phoneNumber !== undefined && cleanPhone.length < 10) {
+    throw new Error('Please enter a valid 10-digit mobile number.');
   }
   if (params.password.length < 6) {
     throw new Error('Password must be at least 6 characters.');
   }
-  if (!params.useFirebaseVerificationLink) {
-    if (!params.verificationToken) {
-      throw new Error('Please verify your Gmail address with OTP before creating an account.');
-    }
-    await checkGmailVerificationToken(cleanEmail, params.verificationToken);
-  }
 
-  const normalizedHandle = displayName
-    .toLowerCase()
-    .replace(/\s+/g, '_')
-    .replace(/[^a-z0-9_]/g, '')
-    .replace(/^_+|_+$/g, '')
-    .slice(0, 24);
   const emailHandle = cleanEmail
     .split('@')[0]
     .toLowerCase()
     .replace(/[^a-z0-9_]/g, '')
     .slice(0, 20);
-  const cleanUser =
-    normalizedHandle.length >= 3 && !looksLikePhoneHandle(normalizedHandle)
-      ? normalizedHandle
-      : emailHandle.length >= 3
-      ? emailHandle
-      : `player_${Date.now().toString().slice(-4)}`;
+  const cleanUser = !looksLikePhoneHandle(rawUsername)
+    ? rawUsername
+    : emailHandle.length >= 3
+    ? emailHandle
+    : `player_${Date.now().toString().slice(-4)}`;
 
   pendingPhoneSignupOverrides.set(cleanEmail, {
     username: cleanUser,
     inGameName: displayName,
-    phoneNumber: '',
+    phoneNumber: cleanPhone,
   });
 
   try {
     const cred = await createUserWithEmailAndPassword(auth, cleanEmail, params.password);
-    if (!params.useFirebaseVerificationLink && params.verificationToken) {
-      consumeGmailVerificationToken(cleanEmail, params.verificationToken).catch(() => {});
-    }
     await updateProfile(cred.user, { displayName });
     await ensureUserProfile(cred.user, {
       username: cleanUser,
       inGameName: displayName,
-      phoneNumber: '',
+      phoneNumber: cleanPhone,
     });
     sendEmailVerification(cred.user).catch(() => {});
     return cred.user;
